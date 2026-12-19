@@ -16,7 +16,7 @@
         </activity>
         <provider
             android:name=".StatusProvider"
-            android:authorities="io.github.heisenberg.xiaoaiinline.status"
+            android:authorities="io.github.heisenbergserein.xiaoaiinline.status"
             android:exported="true" />
     </application>
 </manifest>

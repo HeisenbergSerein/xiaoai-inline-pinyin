@@ -7,7 +7,7 @@ ANDROID_JAR="$TOOLCHAIN/android-sdk/platforms/android-34/android.jar"
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 "$TOOLCHAIN/jdk/bin/javac" -encoding UTF-8 -cp "$ANDROID_JAR" -d "$OUT" \
-  app/src/main/java/io/github/heisenberg/xiaoaiinline/PinyinLogic.java \
-  app/src/test/java/io/github/heisenberg/xiaoaiinline/PinyinLogicTest.java
+  app/src/main/java/io/github/heisenbergserein/xiaoaiinline/PinyinLogic.java \
+  app/src/test/java/io/github/heisenbergserein/xiaoaiinline/PinyinLogicTest.java
 "$TOOLCHAIN/jdk/bin/java" -cp "$OUT" \
-  io.github.heisenberg.xiaoaiinline.PinyinLogicTest
+  io.github.heisenbergserein.xiaoaiinline.PinyinLogicTest

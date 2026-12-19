@@ -38,7 +38,7 @@ fi
 "$BT/aapt2" compile --dir app/src/main/res -o "$WORK/res.zip"
 # aapt2 wants a package attribute; AGP injects it from the namespace,
 # so add it to a build-time copy and keep the source manifest clean.
-sed 's|<manifest |<manifest package="io.github.heisenberg.xiaoaiinline" |' \
+sed 's|<manifest |<manifest package="io.github.heisenbergserein.xiaoaiinline" |' \
   app/src/main/AndroidManifest.xml > "$WORK/AndroidManifest.xml"
 "$BT/aapt2" link -o "$WORK/unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$WORK/AndroidManifest.xml" \
@@ -49,7 +49,7 @@ sed 's|<manifest |<manifest package="io.github.heisenberg.xiaoaiinline" |' \
 # 4. Compile Java (libxposed is compileOnly, not packaged).
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -cp "$ANDROID_JAR:$TOOLCHAIN/libxposed-classes.jar" \
   -d "$WORK/classes" \
-  app/src/main/java/io/github/heisenberg/xiaoaiinline/*.java
+  app/src/main/java/io/github/heisenbergserein/xiaoaiinline/*.java
 
 # 5. Dex.
 "$BT/d8" --lib "$ANDROID_JAR" --min-api 29 --output "$WORK/dex" \

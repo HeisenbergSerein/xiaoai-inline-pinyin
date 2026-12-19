@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace "io.github.heisenberg.xiaoaiinline"
+    namespace "io.github.heisenbergserein.xiaoaiinline"
     compileSdk 34
 
     defaultConfig {
-        applicationId "io.github.heisenberg.xiaoaiinline"
+        applicationId "io.github.heisenbergserein.xiaoaiinline"
         minSdk 29
         targetSdk 34
         versionCode 7
