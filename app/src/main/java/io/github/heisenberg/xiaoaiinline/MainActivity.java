@@ -77,6 +77,25 @@ public final class MainActivity extends Activity {
         Button refresh = primaryButton("刷新诊断状态");
         refresh.setOnClickListener(v -> renderStatus());
         root.addView(refresh);
+        Button copyLog = tonalButton("复制日志");
+        copyLog.setOnClickListener(v -> {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText(
+                    "xiaoai-inline-log", buildLogText()));
+            android.widget.Toast.makeText(this, "日志已复制",
+                    android.widget.Toast.LENGTH_SHORT).show();
+        });
+        root.addView(copyLog);
+        Button shareLog = tonalButton("分享日志");
+        shareLog.setOnClickListener(v -> {
+            android.content.Intent i = new android.content.Intent(
+                    android.content.Intent.ACTION_SEND);
+            i.setType("text/plain");
+            i.putExtra(android.content.Intent.EXTRA_TEXT, buildLogText());
+            startActivity(android.content.Intent.createChooser(i, "分享日志"));
+        });
+        root.addView(shareLog);
         renderStatus();
 
         root.addView(sectionLabel("测试输入框"));
@@ -313,6 +332,31 @@ public final class MainActivity extends Activity {
      * Reading it tells apart: never injected / session not eligible /
      * pinyin never seen / seen but never synced.
      */
+    /** Diagnostics + recent events, lengths/categories only. */
+    private String buildLogText() {
+        SharedPreferences p = getSharedPreferences(StatusProvider.PREFS, 0);
+        StringBuilder sb = new StringBuilder();
+        sb.append("xiaoai-inline v0.6.0 diag\n");
+        sb.append("injected=").append(p.getBoolean("injected", false))
+          .append(" eligible=").append(p.getBoolean("eligible", false))
+          .append(" subtype=").append(p.getString("subtype", "?"))
+          .append(" inputType=0x")
+          .append(Integer.toHexString(p.getInt("inputType", 0)))
+          .append(" hostComposing=").append(p.getBoolean("hostComposing", false))
+          .append(" process=").append(p.getString("process", "?")).append("\n");
+        String[] counters = {"sessions", "textRaw", "textSeen", "drawRaw",
+                "drawSeen", "layoutSeen", "layoutCand", "measureRaw",
+                "measureSeen", "pinyinLike", "syncs"};
+        for (String k : counters) {
+            sb.append(k).append("=").append(p.getInt(k, 0)).append(" ");
+        }
+        sb.append("\nlast=len=").append(p.getInt("lastLen", -1)).append(" ")
+          .append(p.getString("lastCat", "-")).append("\n");
+        sb.append("hooks=").append(p.getString("hooks", "?")).append("\n");
+        sb.append("--- events ---\n").append(p.getString("log", "(none)"));
+        return sb.toString();
+    }
+
     private void renderStatus() {
         statusRows.removeAllViews();
         SharedPreferences p = getSharedPreferences(StatusProvider.PREFS, 0);
@@ -327,15 +371,31 @@ public final class MainActivity extends Activity {
         String when = at == 0 ? "?"
                 : new SimpleDateFormat("HH:mm:ss", Locale.CHINA)
                         .format(new Date(at));
-        addRow("宿主报告时间", when, false);
-        addRow("已注入宿主", "是", false);
-        addRow("会话 eligible", String.valueOf(p.getBoolean("eligible", false)), false);
-        addRow("键盘子类型", p.getString("subtype", "?"), false);
-        addRow("inputType", "0x" + Integer.toHexString(p.getInt("inputType", 0)), false);
-        addRow("宿主自组词", String.valueOf(p.getBoolean("hostComposing", false)), false);
-        addRow("TextView 文本次数", String.valueOf(p.getInt("textSeen", 0)), false);
-        addRow("Canvas 拼音候选次数", String.valueOf(p.getInt("drawSeen", 0)), false);
-        addRow("pinyin-like 次数", String.valueOf(p.getInt("pinyinLike", 0)), false);
-        addRow("同步进输入框次数", String.valueOf(p.getInt("syncs", 0)), true);
+        String[][] rows = {
+                {"宿主报告时间", when},
+                {"已注入宿主", "是"},
+                {"宿主进程", p.getString("process", "?")},
+                {"会话 eligible", String.valueOf(p.getBoolean("eligible", false))},
+                {"会话次数", String.valueOf(p.getInt("sessions", 0))},
+                {"键盘子类型", p.getString("subtype", "?")},
+                {"inputType", "0x" + Integer.toHexString(p.getInt("inputType", 0))},
+                {"宿主自组词", String.valueOf(p.getBoolean("hostComposing", false))},
+                {"TextView 回调次数", String.valueOf(p.getInt("textRaw", 0))},
+                {"TextView 文本次数", String.valueOf(p.getInt("textSeen", 0))},
+                {"Canvas 回调次数", String.valueOf(p.getInt("drawRaw", 0))},
+                {"Canvas 拼音候选次数", String.valueOf(p.getInt("drawSeen", 0))},
+                {"Layout 构造次数", String.valueOf(p.getInt("layoutSeen", 0))},
+                {"Layout 拼音候选次数", String.valueOf(p.getInt("layoutCand", 0))},
+                {"Paint 测量回调次数", String.valueOf(p.getInt("measureRaw", 0))},
+                {"Paint 测量拼音候选次数", String.valueOf(p.getInt("measureSeen", 0))},
+                {"pinyin-like 次数", String.valueOf(p.getInt("pinyinLike", 0))},
+                {"同步进输入框次数", String.valueOf(p.getInt("syncs", 0))},
+                {"最近文本", "len=" + p.getInt("lastLen", -1)
+                        + " " + p.getString("lastCat", "-")},
+                {"Hook 状态", p.getString("hooks", "?")},
+        };
+        for (int i = 0; i < rows.length; i++) {
+            addRow(rows[i][0], rows[i][1], i == rows.length - 1);
+        }
     }
 }

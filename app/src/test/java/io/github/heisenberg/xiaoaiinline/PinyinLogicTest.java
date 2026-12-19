@@ -57,8 +57,12 @@ public final class PinyinLogicTest {
         check("promote n->ni", PinyinLogic.shouldPromote(1, true, "ni"), true);
         check("no promote first sight",
                 PinyinLogic.shouldPromote(0, true, "ni"), false);
-        check("no promote full english word",
-                PinyinLogic.shouldPromote(3, false, "hello"), false);
+        check("no promote full word first continuation",
+                PinyinLogic.shouldPromote(1, false, "hello"), false);
+        check("promote after two continuations (missed early samples)",
+                PinyinLogic.shouldPromote(2, false, "nihao"), true);
+        check("promote separator sample",
+                PinyinLogic.shouldPromote(1, false, "ni'hao"), true);
         check("no promote single letter",
                 PinyinLogic.shouldPromote(1, true, "n"), false);
 
@@ -112,6 +116,27 @@ public final class PinyinLogicTest {
         PinyinLogic.SequenceTracker stale = new PinyinLogic.SequenceTracker();
         stale.feed("n", 0, 4000);
         check("tracker stale ni", stale.feed("ni", 99999, 4000), false);
+
+        // categorize: diagnostics only, never content
+        check("cat pinyin", PinyinLogic.categorize("ni'hao")
+                .equals("lower+sep"), true);
+        check("cat hanzi", PinyinLogic.categorize("你好")
+                .equals("hanzi"), true);
+        check("cat mixed", PinyinLogic.categorize("Ni好1")
+                .equals("lower+upper+digit+hanzi"), true);
+        check("cat empty", PinyinLogic.categorize("").equals("empty"), true);
+        check("draw apostrophe", PinyinLogic.isDrawCandidate("ni'hao"), true);
+        check("draw reject trailing sep only",
+                PinyinLogic.isDrawCandidate("n'"), false);
+        // Range pre-checks used by Paint measure hooks (no substring)
+        check("range ni'hao", PinyinLogic.isDrawCandidate("xni'haoy", 1, 7), true);
+        check("range hanzi", PinyinLogic.isDrawCandidate("你好世界", 0, 4), false);
+        check("range oob", PinyinLogic.isDrawCandidate("nihao", 0, 99), false);
+        check("range null", PinyinLogic.isDrawCandidate((CharSequence) null, 0, 2), false);
+        check("chars nihao", PinyinLogic.isDrawCandidate("nihao".toCharArray(), 0, 5), true);
+        check("chars slice", PinyinLogic.isDrawCandidate("xnihaoy".toCharArray(), 1, 5), true);
+        check("chars oob", PinyinLogic.isDrawCandidate("nihao".toCharArray(), 3, 5), false);
+        check("chars hanzi", PinyinLogic.isDrawCandidate("你好".toCharArray(), 0, 2), false);
 
         if (failures > 0) {
             System.out.println(failures + " test(s) FAILED");

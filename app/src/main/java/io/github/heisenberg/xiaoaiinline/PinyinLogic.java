@@ -111,9 +111,15 @@ final class PinyinLogic {
      * with a full English word is never promoted.
      */
     static boolean shouldPromote(int streak, boolean startedShort, String current) {
-        return streak >= 1
-                && startedShort
-                && stripSeparators(current).length() >= 2;
+        // Layout/measure sampling may miss the first keystrokes, so a
+        // sequence first seen long can still earn trust: a syllable
+        // separator (ni'hao) is a strong pinyin signal English rarely
+        // produces, and two continuations prove typing either way.
+        boolean hasSep = current.indexOf('\'') >= 0
+                || current.indexOf(' ') >= 0;
+        return stripSeparators(current).length() >= 2
+                && ((streak >= 1 && (startedShort || hasSep))
+                    || streak >= 2);
     }
 
     /**
@@ -123,13 +129,22 @@ final class PinyinLogic {
      * hanzi candidates are rejected here before any further work.
      */
     static boolean isDrawCandidate(String s) {
-        int n = s.length();
+        return s != null && isDrawCandidate(s, 0, s.length());
+    }
+
+    /** Range version: scans in place, no substring allocation, so the
+     *  Paint.measureText hot path can reject hanzi/labels in O(len). */
+    static boolean isDrawCandidate(CharSequence s, int start, int end) {
+        if (s == null || start < 0 || end > s.length()) {
+            return false;
+        }
+        int n = end - start;
         if (n < 2 || n > 40) {
             return false;
         }
         int letters = 0;
         boolean prevSep = true;
-        for (int i = 0; i < n; i++) {
+        for (int i = start; i < end; i++) {
             char c = s.charAt(i);
             if (c >= 'a' && c <= 'z') {
                 letters++;
@@ -144,6 +159,57 @@ final class PinyinLogic {
             }
         }
         return letters >= 2;
+    }
+
+    static boolean isDrawCandidate(char[] s, int start, int count) {
+        if (s == null || start < 0 || count < 2 || count > 40
+                || start + count > s.length) {
+            return false;
+        }
+        int letters = 0;
+        boolean prevSep = true;
+        for (int i = start; i < start + count; i++) {
+            char c = s[i];
+            if (c >= 'a' && c <= 'z') {
+                letters++;
+                prevSep = false;
+            } else if (c == ' ' || c == '\'') {
+                if (prevSep) {
+                    return false;
+                }
+                prevSep = true;
+            } else {
+                return false;
+            }
+        }
+        return letters >= 2;
+    }
+
+    /**
+     * Diagnostic character categories, never the content itself:
+     * e.g. "ni'hao" -> "lower+sep", candidates -> "hanzi".
+     */
+    static String categorize(String s) {
+        boolean lower = false, upper = false, digit = false;
+        boolean hanzi = false, sep = false, other = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 'a' && c <= 'z') lower = true;
+            else if (c >= 'A' && c <= 'Z') upper = true;
+            else if (c >= '0' && c <= '9') digit = true;
+            else if (c == ' ' || c == '\'') sep = true;
+            else if (c >= 0x4E00 && c <= 0x9FFF) hanzi = true;
+            else other = true;
+        }
+        StringBuilder sb = new StringBuilder();
+        if (lower) sb.append("lower+");
+        if (upper) sb.append("upper+");
+        if (digit) sb.append("digit+");
+        if (hanzi) sb.append("hanzi+");
+        if (sep) sb.append("sep+");
+        if (other) sb.append("other+");
+        return sb.length() == 0 ? "empty"
+                : sb.substring(0, sb.length() - 1);
     }
 
     /**

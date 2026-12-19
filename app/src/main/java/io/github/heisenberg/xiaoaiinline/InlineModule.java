@@ -1,6 +1,8 @@
 package io.github.heisenberg.xiaoaiinline;
 
+import android.app.Application;
 import android.content.Context;
+import android.database.ContentObserver;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.inputmethodservice.InputMethodService;
@@ -8,6 +10,14 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.BoringLayout;
+import android.text.Layout;
+import android.text.TextDirectionHeuristic;
+import android.text.StaticLayout;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.TextPaint;
+import android.text.style.UnderlineSpan;
 import android.util.Log;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
@@ -37,8 +47,10 @@ import io.github.libxposed.api.XposedModule;
  *    typing continues exactly as before. Worst case is the IME process
  *    misbehaving, recoverable by disabling the module in LSPosed and
  *    force-stopping the IME; it cannot brick the phone.
- *  - Two observation channels: TextView.setText, and Canvas.drawText
- *    (in case the candidate strip is custom-drawn) behind strict
+ *  - Observation channels: TextView.setText, Canvas.drawText, and
+ *    (the host keyboard is Jetpack Compose, whose text is drawn by
+ *    native Skia and never reaches Java Canvas) Paint text measuring
+ *    plus StaticLayout/Layout construction, all behind strict
  *    throttling: ineligible sessions return immediately, a charset /
  *    length pre-check rejects key labels and hanzi in O(1), identical
  *    redraws are deduplicated, no stack traces, no big allocations.
@@ -47,8 +59,9 @@ import io.github.libxposed.api.XposedModule;
  *    labels must never be written into the editor, and committed hanzi
  *    must never be deleted. When in doubt, do nothing.
  *
- * Mechanism: the candidate strip shows the raw pinyin, either in a
- * TextView or drawn on a Canvas. When a continuous typing sequence is
+ * Mechanism: the candidate strip shows the raw pinyin; Compose still
+ * measures and lays it out through Paint/Layout before drawing. When
+ * a continuous typing sequence is
  * recognised there, it is mirrored
  * into the target editor via InputConnection.setComposingText(), so it
  * shows underlined in the input box and is replaced by the committed
@@ -83,6 +96,7 @@ public final class InlineModule extends XposedModule {
     private static long lastCommitAt;
     private static long commitSeq;           // increments per commit
     private static int clearToken;           // invalidates pending clears
+    private static volatile long sessionGen;  // bumps per session/reset
     private static WeakReference<View> composingViewRef;
 
     /** One sequence tracker shared by both channels; the host may
@@ -91,13 +105,50 @@ public final class InlineModule extends XposedModule {
     private static final PinyinLogic.SequenceTracker TRACKER =
             new PinyinLogic.SequenceTracker();
 
-    // ---- diagnostics (counters only, never pinyin content) ----
+    // ---- diagnostics: cumulative counters, never reset by a session,
+    // never pinyin content (length + character category only) ----
+    private static volatile int diagTextRaw;
     private static volatile int diagTextSeen;
+    private static volatile int diagDrawRaw;
     private static volatile int diagDrawSeen;
+    private static volatile int diagLayoutSeen;
+    private static volatile int diagLayoutCand;
+    private static volatile int diagMeasureRaw;
+    private static volatile int diagMeasureSeen;
+    // Observation channels for onDrawText.
+    private static final int CH_DRAW = 0;
+    private static final int CH_MEASURE = 1;
+    private static final int CH_LAYOUT = 2;
     private static volatile int diagPinyinLike;
     private static volatile int diagSyncs;
+    private static volatile int diagSessions;
+    private static volatile int diagLastLen = -1;
+    private static volatile String diagLastCat = "-";
     private static volatile String diagSubtype = "?";
+    private static volatile String diagProcess = "?";
+    private static final StringBuilder HOOK_STATUS = new StringBuilder();
     private static volatile long lastStatusAt;
+    // Recent-event ring buffer for the copy-log button. Event type,
+    // channel, length and character category only; never content.
+    private static final java.util.ArrayDeque<String> EVENT_LOG =
+            new java.util.ArrayDeque<>();
+    private static String lastEventKey = "";
+
+    private static void event(String msg) {
+        synchronized (EVENT_LOG) {
+            if (msg.equals(lastEventKey)) {
+                return; // dedupe identical repeats (redraws/measures)
+            }
+            lastEventKey = msg;
+            EVENT_LOG.addLast(new java.text.SimpleDateFormat("HH:mm:ss",
+                    java.util.Locale.US).format(new java.util.Date())
+                    + " " + msg);
+            while (EVENT_LOG.size() > 200) {
+                EVENT_LOG.pollFirst();
+            }
+        }
+    }
+    private static volatile boolean observerRegistered;
     private static final Uri STATUS_URI = Uri.parse(
             "content://io.github.heisenberg.xiaoaiinline.status");
 
@@ -126,7 +177,8 @@ public final class InlineModule extends XposedModule {
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
-        log("loaded process=" + param.getProcessName());
+        diagProcess = param.getProcessName();
+        log("loaded process=" + diagProcess);
     }
 
     @Override
@@ -135,9 +187,19 @@ public final class InlineModule extends XposedModule {
             return;
         }
         self = this;
+        hookByName(Application.class, "onCreate", chain -> {
+            Object r = chain.proceed();
+            try {
+                appContext = (Application) chain.getThisObject();
+                reportStatus(appContext, true);
+            } catch (Throwable ignored) {
+            }
+            return r;
+        });
         hookLifecycle();
         hookTextView();
         hookDrawText();
+        hookLayoutAndMeasure();
         hookInputConnection();
         log("hooks installed");
     }
@@ -148,15 +210,36 @@ public final class InlineModule extends XposedModule {
                     .setPriority(PRIORITY_DEFAULT)
                     .setExceptionMode(ExceptionMode.PROTECTIVE)
                     .intercept(hooker);
+            recordHook(name, "ok");
         } catch (Throwable t) {
+            recordHook(name, "FAIL:" + t.getClass().getSimpleName());
             log("hook skipped " + name + ": " + t.getClass().getSimpleName());
         }
     }
 
-    private void hookLifecycle() {
+    /** Reflective lookup + hook, recording success/failure per hook so
+     *  a silently missing hook is visible on the diagnostics page. */
+    private void hookByName(Class<?> cls, String name, Hooker hooker,
+                            Class<?>... params) {
         try {
-            hook(InputMethodService.class.getMethod(
-                            "onStartInput", EditorInfo.class, boolean.class),
+            hook(cls.getDeclaredMethod(name, params), hooker,
+                    cls.getSimpleName() + "." + name + "/" + params.length);
+        } catch (Throwable t) {
+            recordHook(cls.getSimpleName() + "." + name + "/" + params.length,
+                    "FAIL:" + t.getClass().getSimpleName());
+            log("hook lookup skipped " + cls.getSimpleName() + "." + name
+                    + ": " + t.getClass().getSimpleName());
+        }
+    }
+
+    private static void recordHook(String name, String result) {
+        synchronized (HOOK_STATUS) {
+            HOOK_STATUS.append(name).append('=').append(result).append(' ');
+        }
+    }
+
+    private void hookLifecycle() {
+            hookByName(InputMethodService.class, "onStartInput",
                     chain -> {
                         Object r = chain.proceed();
                         try {
@@ -166,9 +249,8 @@ public final class InlineModule extends XposedModule {
                             safeReset();
                         }
                         return r;
-                    }, "onStartInput");
-            hook(InputMethodService.class.getMethod(
-                            "onStartInputView", EditorInfo.class, boolean.class),
+                    }, EditorInfo.class, boolean.class);
+            hookByName(InputMethodService.class, "onStartInputView",
                     chain -> {
                         Object r = chain.proceed();
                         try {
@@ -178,26 +260,25 @@ public final class InlineModule extends XposedModule {
                             safeReset();
                         }
                         return r;
-                    }, "onStartInputView");
-            hook(InputMethodService.class.getMethod("onFinishInputView", boolean.class),
+                    }, EditorInfo.class, boolean.class);
+            hookByName(InputMethodService.class, "onFinishInputView",
                     chain -> {
                         try {
                             onSessionEnd();
                         } catch (Throwable ignored) {
                         }
                         return chain.proceed();
-                    }, "onFinishInputView");
-            hook(InputMethodService.class.getMethod("onFinishInput"),
+                    }, boolean.class);
+            hookByName(InputMethodService.class, "onFinishInput",
                     chain -> {
                         try {
                             onSessionEnd();
                         } catch (Throwable ignored) {
                         }
                         return chain.proceed();
-                    }, "onFinishInput");
-            hook(InputMethodService.class.getDeclaredMethod(
-                            "onCurrentInputMethodSubtypeChanged",
-                            InputMethodSubtype.class),
+                    });
+            hookByName(InputMethodService.class,
+                    "onCurrentInputMethodSubtypeChanged",
                     chain -> {
                         Object r = chain.proceed();
                         try {
@@ -207,114 +288,451 @@ public final class InlineModule extends XposedModule {
                             safeReset();
                         }
                         return r;
-                    }, "onCurrentInputMethodSubtypeChanged");
-        } catch (Throwable t) {
-            log("lifecycle hooks skipped: " + t.getClass().getSimpleName());
-        }
+                    }, InputMethodSubtype.class);
     }
 
     private void hookTextView() {
-        try {
-            hook(TextView.class.getMethod(
-                            "setText", CharSequence.class, TextView.BufferType.class),
+            hookByName(TextView.class, "setText",
                     chain -> {
                         Object r = chain.proceed();
                         try {
                             Object view = chain.getThisObject();
-                            Object text = chain.getArgs().get(0);
-                            if (view instanceof TextView) {
+                            CharSequence text =
+                                    (CharSequence) chain.getArgs().get(0);
+                            // Length pre-check before toString().
+                            if (view instanceof TextView
+                                    && (text == null || text.length() <= 80)) {
                                 onTextViewText((TextView) view,
                                         text == null ? "" : text.toString());
+                            } else {
+                                diagTextRaw++;
                             }
                         } catch (Throwable ignored) {
                             safeReset();
                         }
                         return r;
-                    }, "TextView.setText");
-        } catch (Throwable t) {
-            log("textview hook skipped: " + t.getClass().getSimpleName());
-        }
+                    }, CharSequence.class, TextView.BufferType.class);
+        hookByName(TextView.class, "append", chain -> {
+            Object r = chain.proceed();
+            try {
+                Object view = chain.getThisObject();
+                Object text = chain.getArgs().get(0);
+                if (view instanceof TextView && text != null) {
+                    onTextViewText((TextView) view, text.toString());
+                }
+            } catch (Throwable ignored) {
+                safeReset();
+            }
+            return r;
+        }, CharSequence.class);
     }
 
     private void hookDrawText() {
-        try {
-            hook(Canvas.class.getMethod("drawText",
-                            String.class, float.class, float.class, Paint.class),
+            hookByName(Canvas.class, "drawText",
                     chain -> {
                         Object r = chain.proceed();
                         try {
+                            diagDrawRaw++;
                             Object text = chain.getArgs().get(0);
                             if (text != null) {
-                                onDrawText((String) text);
+                                onDrawText((String) text, CH_DRAW);
                             }
                         } catch (Throwable ignored) {
                             safeReset();
                         }
                         return r;
-                    }, "Canvas.drawText(String)");
-            hook(Canvas.class.getMethod("drawText",
-                            CharSequence.class, int.class, int.class,
-                            float.class, float.class, Paint.class),
+                    }, String.class, float.class, float.class, Paint.class);
+            hookByName(Canvas.class, "drawText",
                     chain -> {
                         Object r = chain.proceed();
                         try {
+                            diagDrawRaw++;
                             CharSequence cs = (CharSequence) chain.getArgs().get(0);
                             int start = (Integer) chain.getArgs().get(1);
                             int end = (Integer) chain.getArgs().get(2);
                             if (cs != null && end - start >= 2 && end - start <= 40
                                     && start >= 0 && end <= cs.length()) {
-                                onDrawText(cs.subSequence(start, end).toString());
+                                onDrawText(cs.subSequence(start, end).toString(), CH_DRAW);
                             }
                         } catch (Throwable ignored) {
                             safeReset();
                         }
                         return r;
-                    }, "Canvas.drawText(CharSequence)");
+                    }, CharSequence.class, int.class, int.class,
+                            float.class, float.class, Paint.class);
+        // Remaining drawText overloads. Same O(1) pre-check in onDrawText;
+        // raw counter increments before filtering so diagnostics can tell
+        // "hook never fired" from "fired but nothing pinyin-like".
+        hookByName(Canvas.class, "drawText", chain -> {
+            Object r = chain.proceed();
+            try {
+                char[] text = (char[]) chain.getArgs().get(0);
+                int index = (Integer) chain.getArgs().get(1);
+                int count = (Integer) chain.getArgs().get(2);
+                diagDrawRaw++;
+                if (text != null && count >= 2 && count <= 40
+                        && index >= 0 && index + count <= text.length) {
+                    onDrawText(new String(text, index, count), CH_DRAW);
+                }
+            } catch (Throwable ignored) {
+                safeReset();
+            }
+            return r;
+        }, char[].class, int.class, int.class,
+                float.class, float.class, Paint.class);
+        hookByName(Canvas.class, "drawText", chain -> {
+            Object r = chain.proceed();
+            try {
+                String text = (String) chain.getArgs().get(0);
+                int start = (Integer) chain.getArgs().get(1);
+                int end = (Integer) chain.getArgs().get(2);
+                diagDrawRaw++;
+                if (text != null && end - start >= 2 && end - start <= 40
+                        && start >= 0 && end <= text.length()) {
+                    onDrawText(text.substring(start, end), CH_DRAW);
+                }
+            } catch (Throwable ignored) {
+                safeReset();
+            }
+            return r;
+        }, String.class, int.class, int.class,
+                float.class, float.class, Paint.class);
+        // Layout.draw() (TextView and Compose text) reaches the canvas
+        // through the hidden drawTextRun, not the public drawText
+        // overloads; hook it reflectively, failure is recorded.
+        hookByName(Canvas.class, "drawTextRun", chain -> {
+            Object r = chain.proceed();
+            try {
+                diagDrawRaw++;
+                Object text = chain.getArgs().get(0);
+                int index = (Integer) chain.getArgs().get(1);
+                int count = (Integer) chain.getArgs().get(2);
+                if (text instanceof char[]) {
+                    char[] chars = (char[]) text;
+                    if (count >= 2 && count <= 40 && index >= 0
+                            && index + count <= chars.length) {
+                        onDrawText(new String(chars, index, count), CH_DRAW);
+                    }
+                } else if (text instanceof CharSequence) {
+                    CharSequence cs = (CharSequence) text;
+                    if (count >= 2 && count <= 40 && index >= 0
+                            && index + count <= cs.length()) {
+                        onDrawText(cs.subSequence(index, index + count)
+                                .toString(), CH_DRAW);
+                    }
+                }
+            } catch (Throwable ignored) {
+                safeReset();
+            }
+            return r;
+        }, char[].class, int.class, int.class, int.class, int.class,
+                float.class, float.class, boolean.class, Paint.class);
+        hookByName(Canvas.class, "drawTextRun", chain -> {
+            Object r = chain.proceed();
+            try {
+                diagDrawRaw++;
+                CharSequence cs = (CharSequence) chain.getArgs().get(0);
+                int start = (Integer) chain.getArgs().get(1);
+                int end = (Integer) chain.getArgs().get(2);
+                if (cs != null && end - start >= 2 && end - start <= 40
+                        && start >= 0 && end <= cs.length()) {
+                    onDrawText(cs.subSequence(start, end).toString(), CH_DRAW);
+                }
+            } catch (Throwable ignored) {
+                safeReset();
+            }
+            return r;
+        }, CharSequence.class, int.class, int.class, int.class, int.class,
+                float.class, float.class, boolean.class, Paint.class);
+        // StaticLayout construction carries the full text once per
+        // candidate update (Compose and custom candidate views).
+        hookByName(StaticLayout.Builder.class, "obtain", chain -> {
+            Object r = chain.proceed();
+            try {
+                diagLayoutSeen++;
+                CharSequence cs = (CharSequence) chain.getArgs().get(0);
+                int start = (Integer) chain.getArgs().get(1);
+                int end = (Integer) chain.getArgs().get(2);
+                if (PinyinLogic.isDrawCandidate(cs, start, end)) {
+                    onDrawText(cs.subSequence(start, end).toString(), CH_LAYOUT);
+                }
+            } catch (Throwable ignored) {
+                safeReset();
+            }
+            return r;
+        }, CharSequence.class, int.class, int.class,
+                TextPaint.class, int.class);
+    }
+
+    /**
+     * Every Layout (Static/Dynamic/Boring, hence TextView and Compose
+     * text) carries its full text through this constructor, and any
+     * custom-drawn strip measures its pinyin with Paint before drawing.
+     * Both are cheap observation points: length + charset pre-check
+     * rejects hanzi candidates and key labels before any real work.
+     */
+    private void hookLayoutAndMeasure() {
+        try {
+            hook(Layout.class.getDeclaredConstructor(CharSequence.class,
+                            TextPaint.class, int.class, Layout.Alignment.class,
+                            float.class, float.class))
+                    .setPriority(PRIORITY_DEFAULT)
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object r = chain.proceed();
+                        try {
+                            diagLayoutSeen++;
+                            CharSequence cs =
+                                    (CharSequence) chain.getArgs().get(0);
+                            if (cs != null && PinyinLogic.isDrawCandidate(
+                                    cs, 0, cs.length())) {
+                                onDrawText(cs.toString(), CH_LAYOUT);
+                            }
+                        } catch (Throwable ignored) {
+                            safeReset();
+                        }
+                        return r;
+                    });
+            recordHook("Layout.<init>", "ok");
         } catch (Throwable t) {
-            log("drawtext hooks skipped: " + t.getClass().getSimpleName());
+            recordHook("Layout.<init>",
+                    "FAIL:" + t.getClass().getSimpleName());
+        }
+        hookPaintMeasure();
+        hookBoringLayout();
+    }
+
+    /** Compose simple-text path may go through BoringLayout.isBoring
+     *  (host dex shows direct calls); same pre-check as measure. */
+    private void hookBoringLayout() {
+        hookByName(BoringLayout.class, "isBoring", chain -> {
+            Object r = chain.proceed();
+            onMeasureArg(chain.getArgs().get(0), -1, -1);
+            return r;
+        }, CharSequence.class, TextPaint.class,
+                BoringLayout.Metrics.class);
+        hookByName(BoringLayout.class, "isBoring", chain -> {
+            Object r = chain.proceed();
+            onMeasureArg(chain.getArgs().get(0), -1, -1);
+            return r;
+        }, CharSequence.class, TextPaint.class,
+                TextDirectionHeuristic.class, boolean.class,
+                BoringLayout.Metrics.class);
+    }
+
+    /**
+     * Compose text layout measures every run before native Skia draws
+     * it, so Paint's text-measure surface sees the composing pinyin
+     * even though Canvas.drawText never fires. All overloads share one
+     * extractor: closed channel returns at once, the range pre-check
+     * scans in place (no substring for hanzi/labels), and only a
+     * pinyin-shaped string reaches the sequence tracker.
+     */
+    private void hookPaintMeasure() {
+        // measureText: (String) (String,int,int) (CharSequence,int,int)
+        //              (char[],int,int)
+        hookByName(Paint.class, "measureText", chain -> {
+            Object r = chain.proceed();
+            onMeasureArg(chain.getArgs().get(0), -1, -1);
+            return r;
+        }, String.class);
+        hookByName(Paint.class, "measureText", chain -> {
+            Object r = chain.proceed();
+            onMeasureArg(chain.getArgs().get(0),
+                    (Integer) chain.getArgs().get(1),
+                    (Integer) chain.getArgs().get(2));
+            return r;
+        }, String.class, int.class, int.class);
+        hookByName(Paint.class, "measureText", chain -> {
+            Object r = chain.proceed();
+            onMeasureArg(chain.getArgs().get(0),
+                    (Integer) chain.getArgs().get(1),
+                    (Integer) chain.getArgs().get(2));
+            return r;
+        }, CharSequence.class, int.class, int.class);
+        hookByName(Paint.class, "measureText", chain -> {
+            Object r = chain.proceed();
+            onMeasureChars(chain.getArgs().get(0),
+                    (Integer) chain.getArgs().get(1),
+                    (Integer) chain.getArgs().get(2));
+            return r;
+        }, char[].class, int.class, int.class);
+        // breakText: (String,boolean,float,float[])
+        //            (CharSequence,int,int,boolean,float,float[])
+        //            (char[],int,int,float,float[])
+        hookByName(Paint.class, "breakText", chain -> {
+            Object r = chain.proceed();
+            onMeasureArg(chain.getArgs().get(0), -1, -1);
+            return r;
+        }, String.class, boolean.class, float.class, float[].class);
+        hookByName(Paint.class, "breakText", chain -> {
+            Object r = chain.proceed();
+            onMeasureArg(chain.getArgs().get(0),
+                    (Integer) chain.getArgs().get(1),
+                    (Integer) chain.getArgs().get(2));
+            return r;
+        }, CharSequence.class, int.class, int.class,
+                boolean.class, float.class, float[].class);
+        hookByName(Paint.class, "breakText", chain -> {
+            Object r = chain.proceed();
+            onMeasureChars(chain.getArgs().get(0),
+                    (Integer) chain.getArgs().get(1),
+                    (Integer) chain.getArgs().get(2));
+            return r;
+        }, char[].class, int.class, int.class, float.class, float[].class);
+        // getTextWidths: (String,float[]) (String,int,int,float[])
+        //                (CharSequence,int,int,float[])
+        //                (char[],int,int,float[])
+        hookByName(Paint.class, "getTextWidths", chain -> {
+            Object r = chain.proceed();
+            onMeasureArg(chain.getArgs().get(0), -1, -1);
+            return r;
+        }, String.class, float[].class);
+        hookByName(Paint.class, "getTextWidths", chain -> {
+            Object r = chain.proceed();
+            onMeasureArg(chain.getArgs().get(0),
+                    (Integer) chain.getArgs().get(1),
+                    (Integer) chain.getArgs().get(2));
+            return r;
+        }, String.class, int.class, int.class, float[].class);
+        hookByName(Paint.class, "getTextWidths", chain -> {
+            Object r = chain.proceed();
+            onMeasureArg(chain.getArgs().get(0),
+                    (Integer) chain.getArgs().get(1),
+                    (Integer) chain.getArgs().get(2));
+            return r;
+        }, CharSequence.class, int.class, int.class, float[].class);
+        hookByName(Paint.class, "getTextWidths", chain -> {
+            Object r = chain.proceed();
+            onMeasureChars(chain.getArgs().get(0),
+                    (Integer) chain.getArgs().get(1),
+                    (Integer) chain.getArgs().get(2));
+            return r;
+        }, char[].class, int.class, int.class, float[].class);
+    }
+
+    /** True when observation must not run at all (host composes, our
+     *  own call, or a known-ineligible session). A UI-only process has
+     *  no service yet; it forwards and the IME process re-checks. */
+    private static boolean channelClosed() {
+        return hostComposing || IN_OUR_CALL.get()
+                || (!sessionEligible && serviceRef != null);
+    }
+
+    /** start/end of -1 means the whole string. */
+    private static void onMeasureArg(Object text, int start, int end) {
+        try {
+            if (channelClosed() || !(text instanceof CharSequence)) {
+                return;
+            }
+            diagMeasureRaw++;
+            CharSequence cs = (CharSequence) text;
+            int a = start < 0 ? 0 : start;
+            int b = end < 0 ? cs.length() : end;
+            if (PinyinLogic.isDrawCandidate(cs, a, b)) {
+                onDrawText(cs.subSequence(a, b).toString(), CH_MEASURE);
+            }
+        } catch (Throwable ignored) {
+            safeReset();
+        }
+    }
+
+    private static void onMeasureChars(Object text, int index, int count) {
+        try {
+            if (channelClosed() || !(text instanceof char[])) {
+                return;
+            }
+            diagMeasureRaw++;
+            char[] chars = (char[]) text;
+            if (PinyinLogic.isDrawCandidate(chars, index, count)) {
+                onDrawText(new String(chars, index, count), CH_MEASURE);
+            }
+        } catch (Throwable ignored) {
+            safeReset();
         }
     }
 
     private void hookInputConnection() {
+        hookIcClass(InputConnectionWrapper.class, "wrapperIC");
+    }
+
+    /**
+     * Host InputConnection events. Critical v5 finding: syncs happened
+     * but letters never showed. The host (which does not compose
+     * pinyin itself) plausibly calls finishComposingText() or
+     * setComposingText("") as per-key cleanup; either wipes the
+     * composing region we just wrote, and v5 neither logged nor
+     * blocked it (finish even triggered our own clear first). When
+     * the letters in the editor are ours and the host is not
+     * composing, swallow those clears: for the host they are no-ops
+     * ("no composing region"), for us they are the whole feature.
+     * A non-empty host commit still proceeds and replaces our letters
+     * with hanzi, exactly as intended.
+     */
+    private void hookIcClass(Class<?> cls, String tag) {
         try {
-            hook(InputConnectionWrapper.class.getMethod(
-                            "setComposingText", CharSequence.class, int.class),
+            hook(cls.getMethod("setComposingText", CharSequence.class, int.class),
                     chain -> {
-                        try {
-                            if (!IN_OUR_CALL.get()) {
-                                Object text = chain.getArgs().get(0);
-                                onHostComposing(text == null ? "" : text.toString());
+                        Object text = chain.getArgs().get(0);
+                        String t = text == null ? "" : text.toString();
+                        if (!IN_OUR_CALL.get()) {
+                            event("hostSetComposing len=" + t.length());
+                            if (t.isEmpty() && swallowHostClear()) {
+                                event("hostSetComposingEmpty swallowed");
+                                return Boolean.TRUE;
                             }
-                        } catch (Throwable ignored) {
+                            onHostComposing(t);
                         }
                         return chain.proceed();
-                    }, "IC.setComposingText");
-            hook(InputConnectionWrapper.class.getMethod(
-                            "commitText", CharSequence.class, int.class),
+                    }, tag + ".setComposingText");
+            hook(cls.getMethod("commitText", CharSequence.class, int.class),
                     chain -> {
+                        Object text = chain.getArgs().get(0);
+                        int len = text == null ? 0 : text.toString().length();
+                        if (!IN_OUR_CALL.get() && len == 0 && swallowHostClear()) {
+                            event("hostCommitEmpty swallowed");
+                            return Boolean.TRUE;
+                        }
                         Object r = chain.proceed();
                         try {
                             if (!IN_OUR_CALL.get()) {
-                                Object text = chain.getArgs().get(0);
-                                onHostCommit(text == null ? 0 : text.toString().length());
+                                onHostCommit(len);
                             }
                         } catch (Throwable ignored) {
                         }
                         return r;
-                    }, "IC.commitText");
-            hook(InputConnectionWrapper.class.getMethod("finishComposingText"),
+                    }, tag + ".commitText");
+            hook(cls.getMethod("finishComposingText"),
                     chain -> {
-                        try {
-                            if (!IN_OUR_CALL.get()) {
-                                onHostFinishComposing(
-                                        (InputConnectionWrapper) chain.getThisObject());
+                        if (!IN_OUR_CALL.get()) {
+                            event("hostFinishComposing");
+                            if (swallowHostClear()) {
+                                event("hostFinish swallowed");
+                                return Boolean.TRUE;
                             }
-                        } catch (Throwable ignored) {
                         }
                         return chain.proceed();
-                    }, "IC.finishComposingText");
+                    }, tag + ".finishComposingText");
+            hook(cls.getMethod("deleteSurroundingText", int.class, int.class),
+                    chain -> {
+                        if (!IN_OUR_CALL.get()) {
+                            event("hostDeleteSurrounding before="
+                                    + chain.getArgs().get(0) + " after="
+                                    + chain.getArgs().get(1));
+                        }
+                        return chain.proceed();
+                    }, tag + ".deleteSurroundingText");
         } catch (Throwable t) {
-            log("inputconnection hooks skipped: " + t.getClass().getSimpleName());
+            log("IC hook skipped " + tag + ": " + t.getClass().getSimpleName());
+            recordHook(tag, "FAIL:" + t.getClass().getSimpleName());
+        }
+    }
+
+    /** True when the composing region holds our letters and the host
+     *  is not composing itself, so a host clear must not reach it. */
+    private static boolean swallowHostClear() {
+        synchronized (LOCK) {
+            return sessionEligible && !hostComposing && !ourComposing.isEmpty();
         }
     }
 
@@ -330,6 +748,19 @@ public final class InlineModule extends XposedModule {
             boolean eligible = info != null
                     && PinyinLogic.isEligibleInputType(info.inputType)
                     && !isEnglishSubtype(service);
+            // Restart/focus transients sometimes arrive with null or
+            // TYPE_NULL info (or the IME's own internal view) while
+            // the real editor is unchanged; that flipped eligible
+            // false and reset state mid-typing. Keep the session only
+            // when it still looks like the same editor; a genuine
+            // switch to another app's TYPE_NULL field stays ineligible.
+            if (!eligible && sessionEligible
+                    && (info == null || info.inputType == 0)
+                    && (info == null || info.packageName == null
+                        || info.packageName.equals(lastEditorPkg)
+                        || TARGET_PACKAGE.equals(info.packageName))) {
+                eligible = true;
+            }
             String pkg = info == null ? null : info.packageName;
             int type = info == null ? 0 : info.inputType;
             // onStartInput fires on every focus change (even to another
@@ -346,6 +777,12 @@ public final class InlineModule extends XposedModule {
             sessionEligible = eligible;
             lastEditorPkg = pkg;
             lastInputType = type;
+            if (isStartInput) {
+                diagSessions++;
+            }
+            event("session " + (isStartInput ? "startInput" : "startInputView")
+                    + " eligible=" + eligible + " subtype=" + diagSubtype
+                    + " inputType=0x" + Integer.toHexString(type));
             log("session eligible=" + eligible
                     + " inputType=0x" + Integer.toHexString(type));
         }
@@ -353,7 +790,64 @@ public final class InlineModule extends XposedModule {
             requestSync("");
         }
         hookConcreteInputConnection(service);
+        registerCandidateObserver(service);
         reportStatus(service, true);
+    }
+
+    /**
+     * If the keyboard UI lives in another process of com.xiaomi.type,
+     * that process sees the pinyin but has no InputConnection. It
+     * forwards trusted candidates through StatusProvider; this process
+     * (the one with the IME service) observes and syncs them. In the
+     * common single-process case this never fires.
+     */
+    private static void registerCandidateObserver(InputMethodService service) {
+        if (observerRegistered) {
+            return;
+        }
+        observerRegistered = true;
+        try {
+            service.getContentResolver().registerContentObserver(
+                    STATUS_URI, false, new ContentObserver(MAIN) {
+                        @Override
+                        public void onChange(boolean selfChange) {
+                            onRemoteCandidate(service);
+                        }
+                    });
+        } catch (Throwable ignored) {
+            observerRegistered = false;
+        }
+    }
+
+    private static void onRemoteCandidate(InputMethodService service) {
+        try {
+            Bundle b = service.getContentResolver()
+                    .call(STATUS_URI, "getCandidate", null, null);
+            if (b == null) {
+                return;
+            }
+            String text = b.getString("text", "");
+            long at = b.getLong("at", 0);
+            if (text.isEmpty()
+                    || System.currentTimeMillis() - at > 3000
+                    || !PinyinLogic.isPinyinLike(text)) {
+                return;
+            }
+            synchronized (LOCK) {
+                if (!sessionEligible || hostComposing
+                        || text.equals(ourComposing)) {
+                    return;
+                }
+                ourComposing = text;
+                lastPinyin = text;
+                lastPinyinAt = System.currentTimeMillis();
+            }
+            diagSyncs++;
+            log("remote sync len=" + text.length());
+            requestSync(text);
+            reportStatus(service, false);
+        } catch (Throwable ignored) {
+        }
     }
 
     /**
@@ -364,9 +858,20 @@ public final class InlineModule extends XposedModule {
      * dependency (remote preferences would need the libxposed service
      * library in the app process).
      */
+    private static volatile boolean reportScheduled;
+
     private static void reportStatus(Context ctx, boolean force) {
         long now = System.currentTimeMillis();
         if (!force && now - lastStatusAt < 1000) {
+            // Trailing report so the last counters are never lost
+            // inside the throttle window.
+            if (!reportScheduled) {
+                reportScheduled = true;
+                MAIN.postDelayed(() -> {
+                    reportScheduled = false;
+                    reportStatusThrottledForce();
+                }, 1100);
+            }
             return;
         }
         lastStatusAt = now;
@@ -377,10 +882,26 @@ public final class InlineModule extends XposedModule {
             b.putBoolean("hostComposing", hostComposing);
             b.putString("subtype", diagSubtype);
             b.putInt("inputType", lastInputType);
+            b.putInt("textRaw", diagTextRaw);
             b.putInt("textSeen", diagTextSeen);
+            b.putInt("drawRaw", diagDrawRaw);
             b.putInt("drawSeen", diagDrawSeen);
+            b.putInt("layoutSeen", diagLayoutSeen);
+            b.putInt("layoutCand", diagLayoutCand);
+            b.putInt("measureRaw", diagMeasureRaw);
+            b.putInt("measureSeen", diagMeasureSeen);
             b.putInt("pinyinLike", diagPinyinLike);
             b.putInt("syncs", diagSyncs);
+            b.putInt("sessions", diagSessions);
+            b.putInt("lastLen", diagLastLen);
+            b.putString("lastCat", diagLastCat);
+            b.putString("process", diagProcess);
+            synchronized (HOOK_STATUS) {
+                b.putString("hooks", HOOK_STATUS.toString());
+            }
+            synchronized (EVENT_LOG) {
+                b.putString("log", String.join("\n", EVENT_LOG));
+            }
             b.putLong("at", now);
             ctx.getContentResolver().call(STATUS_URI, "status", null, b);
         } catch (Throwable ignored) {
@@ -390,8 +911,9 @@ public final class InlineModule extends XposedModule {
     private static void reportStatusThrottled() {
         InputMethodService service =
                 serviceRef == null ? null : serviceRef.get();
-        if (service != null) {
-            reportStatus(service, false);
+        Context ctx = service != null ? service : appContext;
+        if (ctx != null) {
+            reportStatus(ctx, false);
         }
     }
 
@@ -446,38 +968,16 @@ public final class InlineModule extends XposedModule {
             Class<?> cls = ic.getClass();
             synchronized (HOOKED_IC_CLASSES) {
                 if (cls == InputConnectionWrapper.class
-                        || !HOOKED_IC_CLASSES.add(cls)) {
+                        || HOOKED_IC_CLASSES.contains(cls)) {
                     return;
                 }
             }
             log("hooking concrete InputConnection " + cls.getSimpleName());
             if (self == null) return;
-            self.hook(cls.getMethod("setComposingText", CharSequence.class, int.class),
-                    chain -> {
-                        try {
-                            if (!IN_OUR_CALL.get()) {
-                                Object text = chain.getArgs().get(0);
-                                onHostComposing(text == null ? "" : text.toString());
-                            }
-                        } catch (Throwable ignored) {
-                            safeReset();
-                        }
-                        return chain.proceed();
-                    }, "concreteIC.setComposingText");
-            self.hook(cls.getMethod("commitText", CharSequence.class, int.class),
-                    chain -> {
-                        Object r = chain.proceed();
-                        try {
-                            if (!IN_OUR_CALL.get()) {
-                                Object text = chain.getArgs().get(0);
-                                onHostCommit(text == null ? 0
-                                        : text.toString().length());
-                            }
-                        } catch (Throwable ignored) {
-                            safeReset();
-                        }
-                        return r;
-                    }, "concreteIC.commitText");
+            synchronized (HOOKED_IC_CLASSES) {
+                HOOKED_IC_CLASSES.add(cls);
+            }
+            self.hookIcClass(cls, "concreteIC");
         } catch (Throwable t) {
             log("concrete IC hook skipped: " + t.getClass().getSimpleName());
         }
@@ -485,6 +985,15 @@ public final class InlineModule extends XposedModule {
 
     /** Fail-open: any unexpected error resets to a clean, inert state. */
     private static void safeReset() {
+        String from = "?";
+        try {
+            StackTraceElement[] st = new Throwable().getStackTrace();
+            if (st.length > 1) {
+                from = st[1].getMethodName();
+            }
+        } catch (Throwable ignored) {
+        }
+        event("safeReset from=" + from);
         synchronized (LOCK) {
             resetLocked();
         }
@@ -500,9 +1009,19 @@ public final class InlineModule extends XposedModule {
         if (hadLetters) {
             requestSync(""); // never leave raw pinyin behind
         }
+        reportStatusThrottledForce();
+    }
+
+    private static void reportStatusThrottledForce() {
+        InputMethodService service =
+                serviceRef == null ? null : serviceRef.get();
+        if (service != null) {
+            reportStatus(service, true);
+        }
     }
 
     private static void resetLocked() {
+        sessionGen++;
         hostComposing = false;
         ourComposing = "";
         lastPinyin = "";
@@ -518,15 +1037,22 @@ public final class InlineModule extends XposedModule {
     // ------------------------------------------------------------------
 
     private static void onTextViewText(TextView view, String raw) {
-        // Fast reject before any allocation/locking: this callback fires
-        // for every TextView in the IME, not just the candidate strip.
-        if (!sessionEligible || hostComposing || IN_OUR_CALL.get()) {
+        // Raw counter first: diagnostics must distinguish "hook never
+        // fired" from "fired but filtered". Counting is O(1); the
+        // expensive checks below still gate on eligibility.
+        diagTextRaw++;
+        if (hostComposing || IN_OUR_CALL.get()) {
             return;
         }
         if (raw.length() > 80) {
             return;
         }
+        if (!sessionEligible && serviceRef != null) {
+            return; // known ineligible session (password/English)
+        }
         diagTextSeen++;
+        diagLastLen = raw.trim().length();
+        diagLastCat = PinyinLogic.categorize(raw.trim());
         String text = raw.trim();
         if (text.isEmpty() || !PinyinLogic.isPinyinLike(text)) {
             synchronized (LOCK) {
@@ -554,22 +1080,33 @@ public final class InlineModule extends XposedModule {
      * (miss, never misjudge). This channel has no "pinyin vanished"
      * signal, so cancelling relies on host commit/finish/session-end.
      */
-    private static void onDrawText(String raw) {
-        if (!sessionEligible || hostComposing || IN_OUR_CALL.get()) {
+    private static void onDrawText(String raw, int channel) {
+        if (channelClosed()) {
             return;
         }
         if (!PinyinLogic.isDrawCandidate(raw)) {
             return;
         }
-        diagDrawSeen++;
+        if (channel == CH_MEASURE) {
+            diagMeasureSeen++;
+        } else if (channel == CH_LAYOUT) {
+            diagLayoutCand++;
+        } else {
+            diagDrawSeen++;
+        }
+        diagLastLen = raw.length();
+        diagLastCat = PinyinLogic.categorize(raw);
         onCandidate(raw, null);
     }
 
     private static void onCandidate(String text, View view) {
         diagPinyinLike++;
+        event("candidate len=" + text.length() + " cat="
+                + PinyinLogic.categorize(text));
         String toSync = null;
+        boolean forward = false;
         synchronized (LOCK) {
-            if (!sessionEligible || hostComposing) {
+            if (hostComposing) {
                 return;
             }
             long now = System.currentTimeMillis();
@@ -584,6 +1121,7 @@ public final class InlineModule extends XposedModule {
                         && PinyinLogic.stripSeparators(text).length() >= 2;
             }
             if (!trusted) {
+                reportStatusThrottled();
                 return;
             }
             if (view != null) {
@@ -592,16 +1130,50 @@ public final class InlineModule extends XposedModule {
             clearToken++; // cancel any pending clear
             lastPinyin = text;
             lastPinyinAt = now;
-            if (!text.equals(ourComposing)) {
+            if (!sessionEligible) {
+                // UI-only process: no InputConnection here. Forward to
+                // the IME process via StatusProvider (it re-checks
+                // eligibility before syncing, so English/password
+                // sessions still never receive letters).
+                forward = serviceRef == null;
+            } else if (!text.equals(ourComposing)) {
                 ourComposing = text;
                 toSync = text;
             }
         }
+        if (forward) {
+            forwardCandidate(text);
+        }
         if (toSync != null) {
             diagSyncs++;
+            event("sync len=" + toSync.length());
             log("sync len=" + toSync.length());
             requestSync(toSync);
-            reportStatusThrottled();
+        }
+        reportStatusThrottled();
+    }
+
+    /** Send a trusted candidate to the IME process. Needs a Context;
+     *  in a UI-only process we may not have the service, so use the
+     *  application context captured at package-ready time if present. */
+    private static volatile Context appContext;
+
+    private static void forwardCandidate(String text) {
+        Context ctx = appContext;
+        if (ctx == null) {
+            InputMethodService service =
+                    serviceRef == null ? null : serviceRef.get();
+            ctx = service;
+        }
+        if (ctx == null) {
+            return;
+        }
+        try {
+            Bundle b = new Bundle();
+            b.putString("text", text);
+            b.putLong("at", System.currentTimeMillis());
+            ctx.getContentResolver().call(STATUS_URI, "candidate", null, b);
+        } catch (Throwable ignored) {
         }
     }
 
@@ -654,6 +1226,7 @@ public final class InlineModule extends XposedModule {
                 return;
             }
             if (!hostComposing) {
+                event("hostComposing len=" + text.length());
                 log("host composes itself len=" + text.length()
                         + ", standing down this session");
             }
@@ -664,6 +1237,7 @@ public final class InlineModule extends XposedModule {
     }
 
     private static void onHostCommit(int commitLen) {
+        event("hostCommit len=" + commitLen);
         synchronized (LOCK) {
             lastCommitAt = System.currentTimeMillis();
             commitSeq++;
@@ -678,58 +1252,81 @@ public final class InlineModule extends XposedModule {
         }
     }
 
-    private static void onHostFinishComposing(InputConnectionWrapper ic) {
-        boolean clear;
-        synchronized (LOCK) {
-            clear = !ourComposing.isEmpty() && !hostComposing;
-            if (clear) {
-                ourComposing = "";
-                lastPinyin = "";
-            }
-        }
-        if (!clear) {
-            return;
-        }
-        // finishComposingText() would commit our pinyin letters as text.
-        // The host never created a composing region, so it means "none";
-        // remove the letters first, then let its call proceed as a no-op.
-        log("host finishComposing: clearing our letters first");
-        IN_OUR_CALL.set(Boolean.TRUE);
-        try {
-            ic.setComposingText("", 1);
-        } catch (Throwable ignored) {
-        } finally {
-            IN_OUR_CALL.set(Boolean.FALSE);
-        }
-    }
-
     // ------------------------------------------------------------------
     // Sync into editor (IPC, never under LOCK, stale requests dropped)
     // ------------------------------------------------------------------
 
     private static void requestSync(String pinyin) {
-        long seq = SYNC_SEQ.incrementAndGet();
-        if (seq != SYNC_SEQ.get()) {
-            return; // superseded before we even started
-        }
-        try {
-            InputMethodService service =
-                    serviceRef == null ? null : serviceRef.get();
-            if (service == null) {
+        final long seq = SYNC_SEQ.incrementAndGet();
+        final long gen = sessionGen;
+        // Measure hooks may fire off the IME main thread; always write
+        // on the main thread and re-fetch the current connection there,
+        // so we never write to a stale editor or race a session switch.
+        Runnable task = () -> {
+            if (seq != SYNC_SEQ.get()) {
+                return; // superseded
+            }
+            if (!pinyin.isEmpty() && gen != sessionGen) {
+                event("sync dropped genChanged len=" + pinyin.length());
                 return;
             }
-            InputConnection ic = service.getCurrentInputConnection();
-            if (ic == null) {
-                return;
-            }
-            IN_OUR_CALL.set(Boolean.TRUE);
             try {
-                ic.setComposingText(pinyin, 1);
-            } finally {
-                IN_OUR_CALL.set(Boolean.FALSE);
+                InputMethodService service =
+                        serviceRef == null ? null : serviceRef.get();
+                if (service == null) {
+                    event("syncFail service=null len=" + pinyin.length());
+                    onSyncFailed(pinyin);
+                    return;
+                }
+                InputConnection ic = service.getCurrentInputConnection();
+                if (ic == null) {
+                    event("syncFail ic=null len=" + pinyin.length());
+                    onSyncFailed(pinyin);
+                    return;
+                }
+                boolean ok;
+                IN_OUR_CALL.set(Boolean.TRUE);
+                try {
+                    CharSequence text = pinyin;
+                    if (!pinyin.isEmpty()) {
+                        SpannableString ss = new SpannableString(pinyin);
+                        ss.setSpan(new UnderlineSpan(), 0, pinyin.length(),
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                        text = ss;
+                    }
+                    ok = ic.setComposingText(text, 1);
+                } finally {
+                    IN_OUR_CALL.set(Boolean.FALSE);
+                }
+                event("syncResult ok=" + ok + " len=" + pinyin.length()
+                        + " ic=" + ic.getClass().getSimpleName());
+                if (!ok) {
+                    onSyncFailed(pinyin);
+                }
+            } catch (Throwable t) {
+                event("syncFail exc=" + t.getClass().getSimpleName()
+                        + " len=" + pinyin.length());
+                log("sync failed: " + t.getClass().getSimpleName());
+                onSyncFailed(pinyin);
             }
-        } catch (Throwable t) {
-            log("sync failed: " + t.getClass().getSimpleName());
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run();
+        } else {
+            MAIN.post(task);
+        }
+    }
+
+    /** A failed sync must not leave ourComposing claiming letters are
+     *  in the editor, or the same candidate would never retry. */
+    private static void onSyncFailed(String pinyin) {
+        if (pinyin.isEmpty()) {
+            return;
+        }
+        synchronized (LOCK) {
+            if (pinyin.equals(ourComposing)) {
+                ourComposing = "";
+            }
         }
     }
 }

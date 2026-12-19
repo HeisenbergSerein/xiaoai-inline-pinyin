@@ -90,9 +90,12 @@ InputConnection.setComposingText("nihao", 1)
 6. 英文模式打单词：观察是否误同步预测词（已知可能，见局限）。
 7. 密码框打字：应完全没有内联字母。
 
-没效果时先打开模块 App 看「诊断」一节并截图：
-从未收到宿主报告 = 没注入；eligible=false = 会话被跳过
-（看子类型/inputType）；pinyin-like=0 = 拼音串没被任何通道看到；
+没效果时先打开模块 App 看「诊断」一节并截图（计数累计不清零，
+打完字切回模块 App 会触发新会话上报）：
+从未收到宿主报告 = 没注入；Hook 状态有 FAIL = 该 Hook 没装上；
+TextView/Canvas 回调次数=0 = 对应绘制路径根本没走；
+回调>0 但 pinyin-like=0 = 看「最近文本」长度/类别判断格式；
+eligible=false = 会话被跳过（看子类型/inputType）；
 pinyin-like>0 但同步=0 = 序列没被信任；同步>0 但输入框没字母 =
 宿主/目标 App 的组词区问题。
 
@@ -104,8 +107,15 @@ adb logcat -s XiaoAiInline
 
 ## 已知局限
 
-- v1 已在真机（宿主 0.2.1788.e355a8f2）实测**无效果**；
-  v2 加了 Canvas 通道与诊断页，**仍未经真机验证**。
+- v1-v3 已在真机（宿主 0.2.1788.e355a8f2）实测**无效果**：
+  已注入、eligible=true，但 TextView/Canvas 计数均为 0。
+  宿主键盘为 Jetpack Compose，文本经 native Skia 绘制，绕过 Java
+  Canvas。v4 抓取面改走 Compose 排版必经的文本测量/布局入口：
+  Paint.measureText/breakText/getTextWidths 全部重载、
+  StaticLayout.Builder.obtain 与 Layout 构造（旧 TextView/Canvas
+  通道保留），
+  诊断改为累计计数 + 每 Hook 安装状态 + 最近文本长度/类别，
+  并支持键盘 UI 与 IME 服务分进程时候选转发。**仍未经真机验证**。
   拼音串格式若带汉字/符号/声调标记，仍可能识别不到。
 - Canvas 通道没有「拼音消失」信号：取消组词靠宿主的
   commit/finish/会话结束清理，个别取消方式可能残留字母，
@@ -127,7 +137,7 @@ adb logcat -s XiaoAiInline
 | `InlineModule.java` | Hook 安装、会话状态机、组词同步。唯一有副作用的文件。 |
 | `PinyinLogic.java` | 纯逻辑：拼音串筛选、序列连续性、输入类型 eligibility。可单测。 |
 | `MainActivity.java` | 说明页 + 诊断状态 + 测试输入框。 |
-| `StatusProvider.java` | 接收宿主进程的诊断计数（仅计数，不含拼音）。 |
+| `StatusProvider.java` | 接收诊断计数（仅计数/类别）；跨进程转发一条瞬态拼音候选，读后清除。 |
 | `PinyinLogicTest.java` | 纯逻辑单元测试（plain main，无 JUnit 依赖）。 |
 | `META-INF/xposed/*` | libxposed 入口、模块配置、作用域。 |
 
