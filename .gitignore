@@ -1,0 +1,21 @@
+# Build outputs
+build/
+app/build/
+.gradle/
+local.properties
+*.apk
+*.aab
+
+# Signing / secrets
+*.keystore
+*.jks
+keystore.properties
+
+# Toolchain (installed outside the repo)
+toolchain/
+
+# Logs / misc
+*.log
+.DS_Store
+.idea/
+*.iml

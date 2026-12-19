@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">超级小爱拼音内联</string>
+    <string name="module_description">让超级小爱输入法的拼音字母像 iPhone 自带输入法一样，以组词形式显示在目标输入框中，选词后替换为汉字。</string>
+</resources>
