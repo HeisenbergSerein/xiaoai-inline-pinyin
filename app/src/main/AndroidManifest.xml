@@ -14,5 +14,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <provider
+            android:name=".StatusProvider"
+            android:authorities="io.github.heisenberg.xiaoaiinline.status"
+            android:exported="true" />
     </application>
 </manifest>

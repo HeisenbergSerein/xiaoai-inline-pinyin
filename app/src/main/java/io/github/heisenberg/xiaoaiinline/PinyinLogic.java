@@ -115,4 +115,79 @@ final class PinyinLogic {
                 && startedShort
                 && stripSeparators(current).length() >= 2;
     }
+
+    /**
+     * Cheap pre-check for the Canvas.drawText channel, which fires many
+     * times per frame: 2-40 chars, only lowercase letters / space /
+     * apostrophe, at least 2 letters. Single-letter key labels and all
+     * hanzi candidates are rejected here before any further work.
+     */
+    static boolean isDrawCandidate(String s) {
+        int n = s.length();
+        if (n < 2 || n > 40) {
+            return false;
+        }
+        int letters = 0;
+        boolean prevSep = true;
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (c >= 'a' && c <= 'z') {
+                letters++;
+                prevSep = false;
+            } else if (c == ' ' || c == '\'') {
+                if (prevSep) {
+                    return false;
+                }
+                prevSep = true;
+            } else {
+                return false;
+            }
+        }
+        return letters >= 2;
+    }
+
+    /**
+     * Tracks one typing sequence across updates, regardless of which
+     * view/canvas produced them (the host may recreate the candidate
+     * TextView on every keystroke, so per-view tracking never promotes).
+     * Repeated identical updates (redraws) do not inflate the streak.
+     */
+    static final class SequenceTracker {
+        private String last = "";
+        private int streak;
+        private boolean startedShort;
+        private boolean trusted;
+        private long lastAt;
+
+        /** Returns true when {@code text} may be synced as pinyin. */
+        boolean feed(String text, long now, long windowMs) {
+            if (text.equals(last)) {
+                lastAt = now;
+                return trusted;
+            }
+            boolean cont = isContinuation(last, text)
+                    && now - lastAt <= windowMs;
+            if (cont) {
+                streak++;
+            } else {
+                streak = 0;
+                startedShort = stripSeparators(text).length() <= 2;
+                trusted = false;
+            }
+            last = text;
+            lastAt = now;
+            if (shouldPromote(streak, startedShort, text)) {
+                trusted = true;
+            }
+            return trusted;
+        }
+
+        void reset() {
+            last = "";
+            streak = 0;
+            startedShort = false;
+            trusted = false;
+            lastAt = 0;
+        }
+    }
 }

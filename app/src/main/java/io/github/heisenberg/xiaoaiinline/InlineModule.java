@@ -1,6 +1,11 @@
 package io.github.heisenberg.xiaoaiinline;
 
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.inputmethodservice.InputMethodService;
+import android.net.Uri;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -14,11 +19,8 @@ import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
-import java.util.Collections;
-import java.util.Map;
 import java.util.HashSet;
 import java.util.Set;
-import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 import io.github.libxposed.api.XposedModule;
@@ -35,16 +37,19 @@ import io.github.libxposed.api.XposedModule;
  *    typing continues exactly as before. Worst case is the IME process
  *    misbehaving, recoverable by disabling the module in LSPosed and
  *    force-stopping the IME; it cannot brick the phone.
- *  - No hot-path hooks: Canvas.drawText is deliberately NOT hooked
- *    (per-frame cost / jank risk). Only TextView.setText on the
- *    candidate strip is observed, with O(1) checks.
+ *  - Two observation channels: TextView.setText, and Canvas.drawText
+ *    (in case the candidate strip is custom-drawn) behind strict
+ *    throttling: ineligible sessions return immediately, a charset /
+ *    length pre-check rejects key labels and hanzi in O(1), identical
+ *    redraws are deduplicated, no stack traces, no big allocations.
  *  - Logs contain event names and lengths only, never pinyin content.
  *  - Prefer missing a sync over misjudging: English words and key
  *    labels must never be written into the editor, and committed hanzi
  *    must never be deleted. When in doubt, do nothing.
  *
- * Mechanism: the candidate strip shows the raw pinyin in a TextView.
- * When a continuous typing sequence is recognised there, it is mirrored
+ * Mechanism: the candidate strip shows the raw pinyin, either in a
+ * TextView or drawn on a Canvas. When a continuous typing sequence is
+ * recognised there, it is mirrored
  * into the target editor via InputConnection.setComposingText(), so it
  * shows underlined in the input box and is replaced by the committed
  * hanzi. If the host ever composes by itself, we stand down for the
@@ -80,15 +85,21 @@ public final class InlineModule extends XposedModule {
     private static int clearToken;           // invalidates pending clears
     private static WeakReference<View> composingViewRef;
 
-    private static final class ViewTrack {
-        String last = "";
-        int streak;
-        boolean startedShort;
-        long at;
-    }
+    /** One sequence tracker shared by both channels; the host may
+     *  recreate candidate views per keystroke, so per-view tracking
+     *  would never accumulate enough streak to trust a sequence. */
+    private static final PinyinLogic.SequenceTracker TRACKER =
+            new PinyinLogic.SequenceTracker();
 
-    private static final Map<View, ViewTrack> VIEW_TRACKS =
-            Collections.synchronizedMap(new WeakHashMap<>());
+    // ---- diagnostics (counters only, never pinyin content) ----
+    private static volatile int diagTextSeen;
+    private static volatile int diagDrawSeen;
+    private static volatile int diagPinyinLike;
+    private static volatile int diagSyncs;
+    private static volatile String diagSubtype = "?";
+    private static volatile long lastStatusAt;
+    private static final Uri STATUS_URI = Uri.parse(
+            "content://io.github.heisenberg.xiaoaiinline.status");
 
     private static final ThreadLocal<Boolean> IN_OUR_CALL =
             ThreadLocal.withInitial(() -> Boolean.FALSE);
@@ -126,6 +137,7 @@ public final class InlineModule extends XposedModule {
         self = this;
         hookLifecycle();
         hookTextView();
+        hookDrawText();
         hookInputConnection();
         log("hooks installed");
     }
@@ -224,6 +236,45 @@ public final class InlineModule extends XposedModule {
         }
     }
 
+    private void hookDrawText() {
+        try {
+            hook(Canvas.class.getMethod("drawText",
+                            String.class, float.class, float.class, Paint.class),
+                    chain -> {
+                        Object r = chain.proceed();
+                        try {
+                            Object text = chain.getArgs().get(0);
+                            if (text != null) {
+                                onDrawText((String) text);
+                            }
+                        } catch (Throwable ignored) {
+                            safeReset();
+                        }
+                        return r;
+                    }, "Canvas.drawText(String)");
+            hook(Canvas.class.getMethod("drawText",
+                            CharSequence.class, int.class, int.class,
+                            float.class, float.class, Paint.class),
+                    chain -> {
+                        Object r = chain.proceed();
+                        try {
+                            CharSequence cs = (CharSequence) chain.getArgs().get(0);
+                            int start = (Integer) chain.getArgs().get(1);
+                            int end = (Integer) chain.getArgs().get(2);
+                            if (cs != null && end - start >= 2 && end - start <= 40
+                                    && start >= 0 && end <= cs.length()) {
+                                onDrawText(cs.subSequence(start, end).toString());
+                            }
+                        } catch (Throwable ignored) {
+                            safeReset();
+                        }
+                        return r;
+                    }, "Canvas.drawText(CharSequence)");
+        } catch (Throwable t) {
+            log("drawtext hooks skipped: " + t.getClass().getSimpleName());
+        }
+    }
+
     private void hookInputConnection() {
         try {
             hook(InputConnectionWrapper.class.getMethod(
@@ -302,6 +353,46 @@ public final class InlineModule extends XposedModule {
             requestSync("");
         }
         hookConcreteInputConnection(service);
+        reportStatus(service, true);
+    }
+
+    /**
+     * Send diagnostic counters to the module app's StatusProvider so the
+     * settings page can show where things stop. Throttled to 1/second
+     * unless forced; counters only, never pinyin content. The provider
+     * is the simplest cross-process channel that needs no extra
+     * dependency (remote preferences would need the libxposed service
+     * library in the app process).
+     */
+    private static void reportStatus(Context ctx, boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && now - lastStatusAt < 1000) {
+            return;
+        }
+        lastStatusAt = now;
+        try {
+            Bundle b = new Bundle();
+            b.putBoolean("injected", true);
+            b.putBoolean("eligible", sessionEligible);
+            b.putBoolean("hostComposing", hostComposing);
+            b.putString("subtype", diagSubtype);
+            b.putInt("inputType", lastInputType);
+            b.putInt("textSeen", diagTextSeen);
+            b.putInt("drawSeen", diagDrawSeen);
+            b.putInt("pinyinLike", diagPinyinLike);
+            b.putInt("syncs", diagSyncs);
+            b.putLong("at", now);
+            ctx.getContentResolver().call(STATUS_URI, "status", null, b);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void reportStatusThrottled() {
+        InputMethodService service =
+                serviceRef == null ? null : serviceRef.get();
+        if (service != null) {
+            reportStatus(service, false);
+        }
     }
 
     /** English keyboard subtype: never mirror English typing. */
@@ -318,6 +409,7 @@ public final class InlineModule extends XposedModule {
             if (tag == null || tag.isEmpty()) {
                 tag = subtype.getLocale();
             }
+            diagSubtype = tag == null ? "?" : tag;
             return tag != null && (tag.startsWith("en_") || tag.startsWith("en-")
                     || tag.equals("en"));
         } catch (Throwable ignored) {
@@ -418,11 +510,11 @@ public final class InlineModule extends XposedModule {
         lastCommitAt = 0;
         clearToken++;
         composingViewRef = null;
-        VIEW_TRACKS.clear();
+        TRACKER.reset();
     }
 
     // ------------------------------------------------------------------
-    // Pinyin detection (TextView channel only)
+    // Pinyin detection (TextView + Canvas channels)
     // ------------------------------------------------------------------
 
     private static void onTextViewText(TextView view, String raw) {
@@ -434,58 +526,69 @@ public final class InlineModule extends XposedModule {
         if (raw.length() > 80) {
             return;
         }
+        diagTextSeen++;
         String text = raw.trim();
+        if (text.isEmpty() || !PinyinLogic.isPinyinLike(text)) {
+            synchronized (LOCK) {
+                View composingView =
+                        composingViewRef == null ? null : composingViewRef.get();
+                if (view == composingView) {
+                    scheduleClearLocked();
+                }
+            }
+            return;
+        }
+        if (!view.isShown()) {
+            return;
+        }
+        onCandidate(text, view);
+    }
+
+    /**
+     * Canvas channel for a custom-drawn candidate strip. drawText fires
+     * many times per frame, so: ineligible session returns at once, the
+     * charset/length pre-check rejects key labels and hanzi, identical
+     * redraws are deduplicated inside the tracker, and a sync IPC only
+     * happens when the trusted pinyin actually changes. Segmented or
+     * per-syllable drawing simply never forms a trusted sequence
+     * (miss, never misjudge). This channel has no "pinyin vanished"
+     * signal, so cancelling relies on host commit/finish/session-end.
+     */
+    private static void onDrawText(String raw) {
+        if (!sessionEligible || hostComposing || IN_OUR_CALL.get()) {
+            return;
+        }
+        if (!PinyinLogic.isDrawCandidate(raw)) {
+            return;
+        }
+        diagDrawSeen++;
+        onCandidate(raw, null);
+    }
+
+    private static void onCandidate(String text, View view) {
+        diagPinyinLike++;
         String toSync = null;
         synchronized (LOCK) {
             if (!sessionEligible || hostComposing) {
                 return;
             }
-            View composingView = composingViewRef == null ? null : composingViewRef.get();
-
-            if (text.isEmpty() || !PinyinLogic.isPinyinLike(text)) {
-                if (view == composingView) {
-                    scheduleClearLocked();
-                }
-                VIEW_TRACKS.remove(view);
-                return;
-            }
-            if (!view.isShown()) {
-                return;
-            }
-
             long now = System.currentTimeMillis();
-            ViewTrack track = VIEW_TRACKS.get(view);
-            if (track == null) {
-                track = new ViewTrack();
-                VIEW_TRACKS.put(view, track);
-            }
-            boolean cont = PinyinLogic.isContinuation(track.last, text)
-                    && now - track.at <= SEQUENCE_WINDOW_MS;
-            if (cont) {
-                track.streak++;
-            } else {
-                track.streak = 0;
-                track.startedShort =
-                        PinyinLogic.stripSeparators(text).length() <= 2;
-            }
-            track.last = text;
-            track.at = now;
-
-            boolean trusted;
-            if (view == composingView) {
-                trusted = true;
-            } else if (!lastPinyin.isEmpty()
-                    && now - lastPinyinAt <= 700
-                    && PinyinLogic.isContinuation(lastPinyin, text)) {
-                trusted = true; // same sequence, view recreated
-            } else {
-                trusted = PinyinLogic.shouldPromote(
-                        track.streak, track.startedShort, text);
+            boolean trusted = TRACKER.feed(text, now, SEQUENCE_WINDOW_MS);
+            if (!trusted) {
+                // Same sequence continuing after a partial commit may
+                // restart the tracker; trust it if it continues what
+                // we last synced within a short window.
+                trusted = !lastPinyin.isEmpty()
+                        && now - lastPinyinAt <= 700
+                        && PinyinLogic.isContinuation(lastPinyin, text)
+                        && PinyinLogic.stripSeparators(text).length() >= 2;
             }
             if (!trusted) {
                 return;
             }
-            composingViewRef = new WeakReference<>(view);
+            if (view != null) {
+                composingViewRef = new WeakReference<>(view);
+            }
             clearToken++; // cancel any pending clear
             lastPinyin = text;
             lastPinyinAt = now;
@@ -495,8 +598,10 @@ public final class InlineModule extends XposedModule {
             }
         }
         if (toSync != null) {
+            diagSyncs++;
             log("sync len=" + toSync.length());
             requestSync(toSync);
+            reportStatusThrottled();
         }
     }
 

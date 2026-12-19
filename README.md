@@ -18,7 +18,7 @@ iPhone 自带拼音输入法式的效果：
 你在键盘上打 n i h a o
         │
         ▼
-宿主候选栏的 TextView 显示 "nihao"   ← 模块 Hook TextView.setText 观察
+宿主候选栏显示 "nihao"（TextView 或 Canvas 自绘）← 模块双通道观察
         │  识别为连续打字序列后
         ▼
 InputConnection.setComposingText("nihao", 1)
@@ -35,9 +35,12 @@ InputConnection.setComposingText("nihao", 1)
 - Hook `InputMethodService` 生命周期拿到输入法实例和当前 `EditorInfo`；
   密码框、`TYPE_NULL`（终端类）、数字/电话/日期等非文本框直接跳过，
   拼音字母不会进密码框。
-- 只观察 `TextView.setText`。**不 Hook `Canvas.drawText`**：
-  那是每帧多次调用的热路径，卡顿风险不值得。代价是宿主若自绘候选栏，
-  本模块识别不到、没效果。
+- 双通道观察：`TextView.setText`，以及自绘候选栏用的
+  `Canvas.drawText`（v2 新增，v1 真机实测无效果后加的）。
+  drawText 是热路径，所以严格限流：会话不 eligible 立即返回，
+  长度/字符集预检先拒掉按键标签和汉字，相同字符串重绘去重，
+  不抓栈；只有可信拼音真正变化时才发一次同步 IPC。
+  分段/逐音节绘制拼不出可信序列，只会漏、不会误。
 - 只信任「连续打字序列」：新串必须是旧串的增删延续（多打字母、退格、
   末音节纠错），或部分选词后剩下的后缀（`nihaoma` → `ma`）；
   且序列必须从 1–2 个字母开始长起来。按键标签、工具栏英文、
@@ -87,6 +90,12 @@ InputConnection.setComposingText("nihao", 1)
 6. 英文模式打单词：观察是否误同步预测词（已知可能，见局限）。
 7. 密码框打字：应完全没有内联字母。
 
+没效果时先打开模块 App 看「诊断」一节并截图：
+从未收到宿主报告 = 没注入；eligible=false = 会话被跳过
+（看子类型/inputType）；pinyin-like=0 = 拼音串没被任何通道看到；
+pinyin-like>0 但同步=0 = 序列没被信任；同步>0 但输入框没字母 =
+宿主/目标 App 的组词区问题。
+
 抓日志（只含事件与长度，不含拼音内容）：
 
 ```bash
@@ -95,8 +104,12 @@ adb logcat -s XiaoAiInline
 
 ## 已知局限
 
-- **未经真机验证**，如上所述。宿主候选栏若不是 TextView 绘制、
-  或拼音串格式带汉字/符号/声调标记，模块识别不到，表现为没效果。
+- v1 已在真机（宿主 0.2.1788.e355a8f2）实测**无效果**；
+  v2 加了 Canvas 通道与诊断页，**仍未经真机验证**。
+  拼音串格式若带汉字/符号/声调标记，仍可能识别不到。
+- Canvas 通道没有「拼音消失」信号：取消组词靠宿主的
+  commit/finish/会话结束清理，个别取消方式可能残留字母，
+  收起键盘即清除。
 - 第一个字母延迟显示（需两个连续更新才信任序列）。
 - 英文预测词也是小写字母串，与拼音无法百分之百区分。
   序列检查能挡住大多数，但英文模式下仍可能偶发误同步；
@@ -113,7 +126,8 @@ adb logcat -s XiaoAiInline
 | --- | --- |
 | `InlineModule.java` | Hook 安装、会话状态机、组词同步。唯一有副作用的文件。 |
 | `PinyinLogic.java` | 纯逻辑：拼音串筛选、序列连续性、输入类型 eligibility。可单测。 |
-| `MainActivity.java` | 说明页 + 测试输入框。 |
+| `MainActivity.java` | 说明页 + 诊断状态 + 测试输入框。 |
+| `StatusProvider.java` | 接收宿主进程的诊断计数（仅计数，不含拼音）。 |
 | `PinyinLogicTest.java` | 纯逻辑单元测试（plain main，无 JUnit 依赖）。 |
 | `META-INF/xposed/*` | libxposed 入口、模块配置、作用域。 |
 

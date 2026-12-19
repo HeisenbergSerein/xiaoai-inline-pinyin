@@ -86,6 +86,33 @@ public final class PinyinLogicTest {
                 InputType.TYPE_CLASS_TEXT
                         | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS), true);
 
+        // isDrawCandidate: key labels and hanzi rejected in pre-check
+        check("draw nihao", PinyinLogic.isDrawCandidate("nihao"), true);
+        check("draw ni hao", PinyinLogic.isDrawCandidate("ni hao"), true);
+        check("draw reject single key", PinyinLogic.isDrawCandidate("n"), false);
+        check("draw reject hanzi", PinyinLogic.isDrawCandidate("你好"), false);
+        check("draw reject capital", PinyinLogic.isDrawCandidate("Hello"), false);
+        check("draw reject long",
+                PinyinLogic.isDrawCandidate("a".repeat(41)), false);
+        check("draw reject leading sep", PinyinLogic.isDrawCandidate(" ni"), false);
+
+        // SequenceTracker: promotes a growing sequence, redraws deduped
+        PinyinLogic.SequenceTracker t = new PinyinLogic.SequenceTracker();
+        check("tracker n", t.feed("n", 0, 4000), false);
+        check("tracker ni", t.feed("ni", 100, 4000), true);
+        check("tracker redraw ni", t.feed("ni", 200, 4000), true);
+        check("tracker nihao", t.feed("nihao", 300, 4000), true);
+        check("tracker backspace", t.feed("niha", 400, 4000), true);
+        check("tracker partial suffix", t.feed("ha", 500, 4000), true);
+        // Full English word appearing at once never promotes
+        PinyinLogic.SequenceTracker e = new PinyinLogic.SequenceTracker();
+        check("tracker hello first", e.feed("hello", 0, 4000), false);
+        check("tracker hello again", e.feed("hello", 100, 4000), false);
+        // Stale sequence restarts instead of continuing
+        PinyinLogic.SequenceTracker stale = new PinyinLogic.SequenceTracker();
+        stale.feed("n", 0, 4000);
+        check("tracker stale ni", stale.feed("ni", 99999, 4000), false);
+
         if (failures > 0) {
             System.out.println(failures + " test(s) FAILED");
             System.exit(1);

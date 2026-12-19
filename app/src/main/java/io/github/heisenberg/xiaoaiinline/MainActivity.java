@@ -1,6 +1,7 @@
 package io.github.heisenberg.xiaoaiinline;
 
 import android.app.Activity;
+import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.widget.Button;
@@ -45,6 +46,17 @@ public final class MainActivity extends Activity {
                         + "不记拼音内容。");
         root.addView(body);
 
+        TextView status = new TextView(this);
+        status.setTextSize(15);
+        status.setPadding(0, pad / 2, 0, pad / 2);
+        root.addView(status);
+
+        Button refresh = new Button(this);
+        refresh.setText("刷新诊断状态");
+        refresh.setOnClickListener(v -> status.setText(readStatus()));
+        root.addView(refresh);
+        status.setText(readStatus());
+
         EditText test = new EditText(this);
         test.setHint("在这里打 nihao，看输入框里有没有字母");
         test.setMinLines(3);
@@ -59,5 +71,34 @@ public final class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.addView(root);
         setContentView(scroll);
+    }
+
+    /**
+     * Diagnostic snapshot written by the IME process via StatusProvider.
+     * Reading it tells apart: never injected / session not eligible /
+     * pinyin never seen / seen but never synced.
+     */
+    private String readStatus() {
+        SharedPreferences p = getSharedPreferences(StatusProvider.PREFS, 0);
+        if (!p.getBoolean("injected", false)) {
+            return "诊断：从未收到宿主报告。模块可能没注入超级小爱进程"
+                    + "（检查 LSPosed 是否启用、作用域是否勾选、"
+                    + "强停输入法后再打开任意输入框，然后回来刷新）。";
+        }
+        long at = p.getLong("at", 0);
+        String when = at == 0 ? "?"
+                : new java.text.SimpleDateFormat("HH:mm:ss",
+                        java.util.Locale.CHINA).format(new java.util.Date(at));
+        return "诊断（宿主报告于 " + when + "）：\n"
+                + "已注入宿主：是\n"
+                + "会话 eligible：" + p.getBoolean("eligible", false)
+                + "（子类型 " + p.getString("subtype", "?")
+                + "，inputType=0x"
+                + Integer.toHexString(p.getInt("inputType", 0)) + "）\n"
+                + "宿主自组词：" + p.getBoolean("hostComposing", false) + "\n"
+                + "TextView 文本次数：" + p.getInt("textSeen", 0) + "\n"
+                + "Canvas 拼音候选次数：" + p.getInt("drawSeen", 0) + "\n"
+                + "pinyin-like 次数：" + p.getInt("pinyinLike", 0) + "\n"
+                + "同步进输入框次数：" + p.getInt("syncs", 0);
     }
 }
