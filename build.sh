@@ -43,7 +43,7 @@ sed 's|<manifest |<manifest package="io.github.heisenberg.xiaoaiinline" |' \
 "$BT/aapt2" link -o "$WORK/unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$WORK/AndroidManifest.xml" \
   --min-sdk-version 29 --target-sdk-version 34 \
-  --version-code 6 --version-name 0.6.0 \
+  --version-code 7 --version-name 0.7.0 \
   "$WORK/res.zip"
 
 # 4. Compile Java (libxposed is compileOnly, not packaged).

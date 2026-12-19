@@ -6,8 +6,11 @@ import android.text.InputType;
  * Pure, side-effect-free decision logic. Kept separate from the hooks so
  * it can be unit-tested on a desktop JVM (see PinyinLogicTest).
  *
- * Design rule: prefer missing a sync over misjudging. Anything that is
- * not clearly a pinyin typing sequence is rejected.
+ * Design rule (user, v7): whatever is typed in a Chinese session goes
+ * into the editor at once, first letter included, pinyin/English mixed
+ * input included. No trust accumulation, no length caps. The only
+ * bottom lines live in isEligibleInputType (password/number fields)
+ * and in the module (English subtype, committed hanzi untouched).
  */
 final class PinyinLogic {
 
@@ -41,7 +44,7 @@ final class PinyinLogic {
      */
     static boolean isPinyinLike(String s) {
         int n = s.length();
-        if (n == 0 || n > 72) {
+        if (n == 0) {
             return false;
         }
         boolean prevSep = true; // first char must be a letter
@@ -59,6 +62,19 @@ final class PinyinLogic {
             }
         }
         return true; // trailing separator ("ni'") is fine while typing
+    }
+
+    /**
+     * Host finish/empty-clear while our letters are in the editor:
+     * device log shows this arrives when the pinyin was deleted to
+     * empty, not per keystroke. The finish itself must still be
+     * swallowed (letting it through would commit the letters as
+     * permanent text), but an immediate active clear must follow or
+     * the last letters stay behind.
+     */
+    static boolean shouldScheduleClearOnHostClear(boolean eligible,
+            boolean hostComposing, int ourLetters) {
+        return eligible && !hostComposing && ourLetters > 0;
     }
 
     static String stripSeparators(String s) {
@@ -104,29 +120,20 @@ final class PinyinLogic {
     }
 
     /**
-     * Should a newly seen sequence on one view be trusted as the pinyin
-     * composing strip? Require: at least two continuous updates, the
-     * sequence started short (1-2 letters, as real typing does), and the
-     * current string has at least 2 letters. A view that first appears
-     * with a full English word is never promoted.
+     * v7: no trust accumulation. Any candidate string with at least
+     * one letter syncs immediately, first keystroke included, long
+     * mixed-input English words included.
      */
     static boolean shouldPromote(int streak, boolean startedShort, String current) {
-        // Layout/measure sampling may miss the first keystrokes, so a
-        // sequence first seen long can still earn trust: a syllable
-        // separator (ni'hao) is a strong pinyin signal English rarely
-        // produces, and two continuations prove typing either way.
-        boolean hasSep = current.indexOf('\'') >= 0
-                || current.indexOf(' ') >= 0;
-        return stripSeparators(current).length() >= 2
-                && ((streak >= 1 && (startedShort || hasSep))
-                    || streak >= 2);
+        return stripSeparators(current).length() >= 1;
     }
 
     /**
-     * Cheap pre-check for the Canvas.drawText channel, which fires many
-     * times per frame: 2-40 chars, only lowercase letters / space /
-     * apostrophe, at least 2 letters. Single-letter key labels and all
-     * hanzi candidates are rejected here before any further work.
+     * Cheap pre-check for the draw/measure/layout channels, which fire
+     * many times per frame: only lowercase letters / space / apostrophe,
+     * at least 1 letter, no length cap. A single lowercase letter is
+     * the first pinyin keystroke and syncs at once. Uppercase key
+     * labels and all hanzi candidates are rejected here.
      */
     static boolean isDrawCandidate(String s) {
         return s != null && isDrawCandidate(s, 0, s.length());
@@ -139,7 +146,7 @@ final class PinyinLogic {
             return false;
         }
         int n = end - start;
-        if (n < 2 || n > 40) {
+        if (n < 1) {
             return false;
         }
         int letters = 0;
@@ -158,11 +165,11 @@ final class PinyinLogic {
                 return false;
             }
         }
-        return letters >= 2;
+        return letters >= 1;
     }
 
     static boolean isDrawCandidate(char[] s, int start, int count) {
-        if (s == null || start < 0 || count < 2 || count > 40
+        if (s == null || start < 0 || count < 1
                 || start + count > s.length) {
             return false;
         }
@@ -182,7 +189,7 @@ final class PinyinLogic {
                 return false;
             }
         }
-        return letters >= 2;
+        return letters >= 1;
     }
 
     /**
@@ -213,47 +220,28 @@ final class PinyinLogic {
     }
 
     /**
-     * Tracks one typing sequence across updates, regardless of which
-     * view/canvas produced them (the host may recreate the candidate
-     * TextView on every keystroke, so per-view tracking never promotes).
-     * Repeated identical updates (redraws) do not inflate the streak.
+     * v7: no streak, no repeat-sighting trust, no started-short rule.
+     * Every candidate sighting may sync immediately; the tracker only
+     * remembers the last string so identical redraws stay deduplicated
+     * upstream (ourComposing equality) and reset() has something to do.
      */
     static final class SequenceTracker {
         private String last = "";
-        private int streak;
-        private boolean startedShort;
-        private boolean trusted;
-        private long lastAt;
 
         /** Returns true when {@code text} may be synced as pinyin. */
         boolean feed(String text, long now, long windowMs) {
-            if (text.equals(last)) {
-                lastAt = now;
-                return trusted;
-            }
-            boolean cont = isContinuation(last, text)
-                    && now - lastAt <= windowMs;
-            if (cont) {
-                streak++;
-            } else {
-                streak = 0;
-                startedShort = stripSeparators(text).length() <= 2;
-                trusted = false;
-            }
+            return feed(text, now, windowMs, true);
+        }
+
+        boolean feed(String text, long now, long windowMs,
+                     boolean repeatTrust) {
             last = text;
-            lastAt = now;
-            if (shouldPromote(streak, startedShort, text)) {
-                trusted = true;
-            }
-            return trusted;
+            return shouldPromote(0, true, text);
         }
 
         void reset() {
             last = "";
-            streak = 0;
-            startedShort = false;
-            trusted = false;
-            lastAt = 0;
         }
     }
+
 }

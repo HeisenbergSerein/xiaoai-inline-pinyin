@@ -74,14 +74,6 @@ public final class InlineModule extends XposedModule {
     private static volatile InlineModule self;
     private static final String TARGET_PACKAGE = "com.xiaomi.type";
 
-    /** After a commit, an empty pinyin update means "candidate consumed",
-     *  not "user cancelled", for this long. */
-    private static final long COMMIT_GRACE_MS = 900;
-    /** Delay before removing letters on cancel, so a commit or a
-     *  remaining-pinyin update arriving right after can win. */
-    private static final long CLEAR_DELAY_MS = 260;
-    /** A typing sequence must continue within this window. */
-    private static final long SEQUENCE_WINDOW_MS = 4000;
 
     // ---- session state, guarded by LOCK; IPC never happens under it ----
     private static final Object LOCK = new Object();
@@ -99,9 +91,7 @@ public final class InlineModule extends XposedModule {
     private static volatile long sessionGen;  // bumps per session/reset
     private static WeakReference<View> composingViewRef;
 
-    /** One sequence tracker shared by both channels; the host may
-     *  recreate candidate views per keystroke, so per-view tracking
-     *  would never accumulate enough streak to trust a sequence. */
+    /** Shared candidate tracker; v7 trusts every sighting at once. */
     private static final PinyinLogic.SequenceTracker TRACKER =
             new PinyinLogic.SequenceTracker();
 
@@ -350,7 +340,7 @@ public final class InlineModule extends XposedModule {
                             CharSequence cs = (CharSequence) chain.getArgs().get(0);
                             int start = (Integer) chain.getArgs().get(1);
                             int end = (Integer) chain.getArgs().get(2);
-                            if (cs != null && end - start >= 2 && end - start <= 40
+                            if (cs != null && end - start >= 1 && end - start <= 40
                                     && start >= 0 && end <= cs.length()) {
                                 onDrawText(cs.subSequence(start, end).toString(), CH_DRAW);
                             }
@@ -387,7 +377,7 @@ public final class InlineModule extends XposedModule {
                 int start = (Integer) chain.getArgs().get(1);
                 int end = (Integer) chain.getArgs().get(2);
                 diagDrawRaw++;
-                if (text != null && end - start >= 2 && end - start <= 40
+                if (text != null && end - start >= 1 && end - start <= 40
                         && start >= 0 && end <= text.length()) {
                     onDrawText(text.substring(start, end), CH_DRAW);
                 }
@@ -434,7 +424,7 @@ public final class InlineModule extends XposedModule {
                 CharSequence cs = (CharSequence) chain.getArgs().get(0);
                 int start = (Integer) chain.getArgs().get(1);
                 int end = (Integer) chain.getArgs().get(2);
-                if (cs != null && end - start >= 2 && end - start <= 40
+                if (cs != null && end - start >= 1 && end - start <= 40
                         && start >= 0 && end <= cs.length()) {
                     onDrawText(cs.subSequence(start, end).toString(), CH_DRAW);
                 }
@@ -678,7 +668,7 @@ public final class InlineModule extends XposedModule {
                         if (!IN_OUR_CALL.get()) {
                             event("hostSetComposing len=" + t.length());
                             if (t.isEmpty() && swallowHostClear()) {
-                                event("hostSetComposingEmpty swallowed");
+                                event("hostSetComposingEmpty swallowed+cleared");
                                 return Boolean.TRUE;
                             }
                             onHostComposing(t);
@@ -690,7 +680,7 @@ public final class InlineModule extends XposedModule {
                         Object text = chain.getArgs().get(0);
                         int len = text == null ? 0 : text.toString().length();
                         if (!IN_OUR_CALL.get() && len == 0 && swallowHostClear()) {
-                            event("hostCommitEmpty swallowed");
+                            event("hostCommitEmpty swallowed+cleared");
                             return Boolean.TRUE;
                         }
                         Object r = chain.proceed();
@@ -707,7 +697,7 @@ public final class InlineModule extends XposedModule {
                         if (!IN_OUR_CALL.get()) {
                             event("hostFinishComposing");
                             if (swallowHostClear()) {
-                                event("hostFinish swallowed");
+                                event("hostFinish swallowed+cleared");
                                 return Boolean.TRUE;
                             }
                         }
@@ -728,11 +718,24 @@ public final class InlineModule extends XposedModule {
         }
     }
 
-    /** True when the composing region holds our letters and the host
-     *  is not composing itself, so a host clear must not reach it. */
+    /**
+     * True when the composing region holds our letters and the host
+     * is not composing itself, so a host clear must not reach it
+     * directly (finish would commit the letters as permanent text).
+     * But the v6 device log shows hostFinish arriving when the
+     * pinyin was backspaced to empty; swallowing it alone left the
+     * last 2 letters behind. So clear actively and immediately
+     * (user: backspace must take effect at once); a new candidate
+     * or hanzi commit right after simply syncs/commits over it.
+     */
     private static boolean swallowHostClear() {
         synchronized (LOCK) {
-            return sessionEligible && !hostComposing && !ourComposing.isEmpty();
+            if (!PinyinLogic.shouldScheduleClearOnHostClear(
+                    sessionEligible, hostComposing, ourComposing.length())) {
+                return false;
+            }
+            scheduleClearLocked();
+            return true;
         }
     }
 
@@ -1044,9 +1047,6 @@ public final class InlineModule extends XposedModule {
         if (hostComposing || IN_OUR_CALL.get()) {
             return;
         }
-        if (raw.length() > 80) {
-            return;
-        }
         if (!sessionEligible && serviceRef != null) {
             return; // known ineligible session (password/English)
         }
@@ -1067,7 +1067,7 @@ public final class InlineModule extends XposedModule {
         if (!view.isShown()) {
             return;
         }
-        onCandidate(text, view);
+        onCandidate(text, view, true);
     }
 
     /**
@@ -1096,10 +1096,11 @@ public final class InlineModule extends XposedModule {
         }
         diagLastLen = raw.length();
         diagLastCat = PinyinLogic.categorize(raw);
-        onCandidate(raw, null);
+        onCandidate(raw, null, channel != CH_DRAW);
     }
 
-    private static void onCandidate(String text, View view) {
+    private static void onCandidate(String text, View view,
+                                    boolean repeatTrust) {
         diagPinyinLike++;
         event("candidate len=" + text.length() + " cat="
                 + PinyinLogic.categorize(text));
@@ -1110,20 +1111,8 @@ public final class InlineModule extends XposedModule {
                 return;
             }
             long now = System.currentTimeMillis();
-            boolean trusted = TRACKER.feed(text, now, SEQUENCE_WINDOW_MS);
-            if (!trusted) {
-                // Same sequence continuing after a partial commit may
-                // restart the tracker; trust it if it continues what
-                // we last synced within a short window.
-                trusted = !lastPinyin.isEmpty()
-                        && now - lastPinyinAt <= 700
-                        && PinyinLogic.isContinuation(lastPinyin, text)
-                        && PinyinLogic.stripSeparators(text).length() >= 2;
-            }
-            if (!trusted) {
-                reportStatusThrottled();
-                return;
-            }
+            // v7: no trust accumulation, candidate syncs at once.
+            TRACKER.feed(text, now, 0, repeatTrust);
             if (view != null) {
                 composingViewRef = new WeakReference<>(view);
             }
@@ -1178,42 +1167,27 @@ public final class InlineModule extends XposedModule {
     }
 
     /**
-     * Caller holds LOCK. Pinyin vanished from the strip: either the user
-     * cancelled (remove our letters) or a candidate was just committed
-     * (Android already replaced the composing region; deleting anything
-     * would eat hanzi). Wait briefly and let a commit win.
+     * Caller holds LOCK. Pinyin vanished / host clear swallowed:
+     * remove our letters immediately (backspace-to-empty must take
+     * effect at once, no delay). If a hanzi commit just consumed the
+     * composing region, there is nothing of ours left to remove and
+     * committed text is never touched.
      */
     private static void scheduleClearLocked() {
         lastPinyin = "";
         composingViewRef = null;
+        clearToken++;
         if (ourComposing.isEmpty()) {
             return;
         }
-        final int token = ++clearToken;
-        final long clearedAt = System.currentTimeMillis();
-        final long seqAtClear = commitSeq;
-        MAIN.postDelayed(() -> {
-            boolean clear = false;
-            synchronized (LOCK) {
-                if (token != clearToken || !lastPinyin.isEmpty()) {
-                    return; // superseded, or new pinyin already synced
-                }
-                if (commitSeq != seqAtClear
-                        || clearedAt - lastCommitAt <= COMMIT_GRACE_MS) {
-                    ourComposing = ""; // commit consumed the composing region
-                    log("clear skipped: recent commit");
-                    return;
-                }
-                if (!ourComposing.isEmpty()) {
-                    ourComposing = "";
-                    clear = true;
-                }
-            }
-            if (clear) {
-                log("cancel: removing letters");
-                requestSync("");
-            }
-        }, CLEAR_DELAY_MS);
+        // ourComposing non-empty means these letters were synced after
+        // any commit (commit clears it), so removing them cannot eat
+        // committed hanzi; setComposingText("") only empties the
+        // composing region.
+        ourComposing = "";
+        log("cancel: removing letters");
+        // IPC off-lock, same as syncs: post to main thread.
+        MAIN.post(() -> requestSync(""));
     }
 
     // ------------------------------------------------------------------

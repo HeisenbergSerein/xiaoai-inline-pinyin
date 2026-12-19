@@ -33,7 +33,7 @@ public final class PinyinLogicTest {
         check("reject leading sep", PinyinLogic.isPinyinLike("'ni"), false);
         check("reject double sep", PinyinLogic.isPinyinLike("ni  hao"), false);
         check("reject symbol", PinyinLogic.isPinyinLike("ni-hao"), false);
-        check("reject too long", PinyinLogic.isPinyinLike("a".repeat(73)), false);
+        check("long mixed word ok", PinyinLogic.isPinyinLike("a".repeat(200)), true);
 
         // isContinuation
         check("append", PinyinLogic.isContinuation("ni", "nih"), true);
@@ -53,18 +53,13 @@ public final class PinyinLogicTest {
         check("reject empty prev", PinyinLogic.isContinuation("", "ni"), false);
         check("reject jump", PinyinLogic.isContinuation("n", "nihaoma"), false);
 
-        // shouldPromote: sequence must start short and continue
-        check("promote n->ni", PinyinLogic.shouldPromote(1, true, "ni"), true);
-        check("no promote first sight",
-                PinyinLogic.shouldPromote(0, true, "ni"), false);
-        check("no promote full word first continuation",
-                PinyinLogic.shouldPromote(1, false, "hello"), false);
-        check("promote after two continuations (missed early samples)",
-                PinyinLogic.shouldPromote(2, false, "nihao"), true);
-        check("promote separator sample",
-                PinyinLogic.shouldPromote(1, false, "ni'hao"), true);
-        check("no promote single letter",
-                PinyinLogic.shouldPromote(1, true, "n"), false);
+        // shouldPromote v7: no restrictions, first sighting syncs
+        check("promote first n", PinyinLogic.shouldPromote(0, true, "n"), true);
+        check("promote first ni", PinyinLogic.shouldPromote(0, true, "ni"), true);
+        check("promote mixed long english",
+                PinyinLogic.shouldPromote(0, false, "hello"), true);
+        check("promote very long",
+                PinyinLogic.shouldPromote(0, false, "a".repeat(200)), true);
 
         // isEligibleInputType: passwords and non-text never compose
         check("text eligible",
@@ -93,29 +88,44 @@ public final class PinyinLogicTest {
         // isDrawCandidate: key labels and hanzi rejected in pre-check
         check("draw nihao", PinyinLogic.isDrawCandidate("nihao"), true);
         check("draw ni hao", PinyinLogic.isDrawCandidate("ni hao"), true);
-        check("draw reject single key", PinyinLogic.isDrawCandidate("n"), false);
+        check("draw single seed", PinyinLogic.isDrawCandidate("n"), true);
         check("draw reject hanzi", PinyinLogic.isDrawCandidate("你好"), false);
         check("draw reject capital", PinyinLogic.isDrawCandidate("Hello"), false);
-        check("draw reject long",
-                PinyinLogic.isDrawCandidate("a".repeat(41)), false);
+        check("draw long mixed ok",
+                PinyinLogic.isDrawCandidate("a".repeat(200)), true);
         check("draw reject leading sep", PinyinLogic.isDrawCandidate(" ni"), false);
 
-        // SequenceTracker: promotes a growing sequence, redraws deduped
+        // SequenceTracker v7: every sighting syncs immediately
         PinyinLogic.SequenceTracker t = new PinyinLogic.SequenceTracker();
-        check("tracker n", t.feed("n", 0, 4000), false);
+        check("tracker n first letter", t.feed("n", 0, 4000), true);
         check("tracker ni", t.feed("ni", 100, 4000), true);
-        check("tracker redraw ni", t.feed("ni", 200, 4000), true);
-        check("tracker nihao", t.feed("nihao", 300, 4000), true);
-        check("tracker backspace", t.feed("niha", 400, 4000), true);
-        check("tracker partial suffix", t.feed("ha", 500, 4000), true);
-        // Full English word appearing at once never promotes
+        check("tracker nih", t.feed("nih", 200, 4000), true);
+        check("tracker niha", t.feed("niha", 300, 4000), true);
+        check("tracker nihao", t.feed("nihao", 400, 4000), true);
+        // Backspace: every step updates at once, down to one letter
+        check("tracker backspace niha", t.feed("niha", 500, 4000), true);
+        check("tracker backspace nih", t.feed("nih", 600, 4000), true);
+        check("tracker backspace ni", t.feed("ni", 700, 4000), true);
+        check("tracker backspace n", t.feed("n", 800, 4000), true);
+        // Mixed input: long English word syncs too
         PinyinLogic.SequenceTracker e = new PinyinLogic.SequenceTracker();
-        check("tracker hello first", e.feed("hello", 0, 4000), false);
-        check("tracker hello again", e.feed("hello", 100, 4000), false);
-        // Stale sequence restarts instead of continuing
-        PinyinLogic.SequenceTracker stale = new PinyinLogic.SequenceTracker();
-        stale.feed("n", 0, 4000);
-        check("tracker stale ni", stale.feed("ni", 99999, 4000), false);
+        check("tracker hello first", e.feed("hello", 0, 4000), true);
+        check("tracker helloworld", e.feed("helloworld", 100, 4000), true);
+        // Draw channel also immediate in v7
+        PinyinLogic.SequenceTracker dr = new PinyinLogic.SequenceTracker();
+        check("draw n immediate", dr.feed("n", 0, 4000, false), true);
+        // Delete-to-empty: host clear with our letters present must
+        // swallow + actively clear; no letters / host composing: no.
+        check("clear on delete empty",
+                PinyinLogic.shouldScheduleClearOnHostClear(true, false, 2), true);
+        check("clear single letter left",
+                PinyinLogic.shouldScheduleClearOnHostClear(true, false, 1), true);
+        check("no clear nothing ours",
+                PinyinLogic.shouldScheduleClearOnHostClear(true, false, 0), false);
+        check("no clear host composing",
+                PinyinLogic.shouldScheduleClearOnHostClear(true, true, 2), false);
+        check("no clear ineligible",
+                PinyinLogic.shouldScheduleClearOnHostClear(false, false, 2), false);
 
         // categorize: diagnostics only, never content
         check("cat pinyin", PinyinLogic.categorize("ni'hao")
@@ -126,8 +136,8 @@ public final class PinyinLogicTest {
                 .equals("lower+upper+digit+hanzi"), true);
         check("cat empty", PinyinLogic.categorize("").equals("empty"), true);
         check("draw apostrophe", PinyinLogic.isDrawCandidate("ni'hao"), true);
-        check("draw reject trailing sep only",
-                PinyinLogic.isDrawCandidate("n'"), false);
+        check("draw trailing sep ok",
+                PinyinLogic.isDrawCandidate("n'"), true);
         // Range pre-checks used by Paint measure hooks (no substring)
         check("range ni'hao", PinyinLogic.isDrawCandidate("xni'haoy", 1, 7), true);
         check("range hanzi", PinyinLogic.isDrawCandidate("你好世界", 0, 4), false);
