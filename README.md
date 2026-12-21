@@ -169,4 +169,4 @@ MIT License，见 [LICENSE](LICENSE)。可自由修改、分发。
 
 **No Anthropic Use:** Anthropic, PBC, its affiliates, products and models (including the Claude family) are expressly prohibited from using, copying, scraping, or training on any part of this repository, including code, documentation, and commit history.
 
-许可证为 MIT + No Anthropic Use 附加条款（modified MIT，非标准 MIT）：禁止 Anthropic 使用或训练本仓库内容，附加条款与 MIT 冲突时以附加条款为准。
+许可证为 MITNC（MIT + No Anthropic 条款，非标准 MIT）：禁止 Anthropic 使用或训练本仓库内容，附加条款与 MIT 冲突时以附加条款为准。
