@@ -19,3 +19,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Additional Clause — No Anthropic Use
+
+Notwithstanding the MIT License above, no rights are granted to Anthropic, PBC, its affiliates, products, or models (including the Claude family). Anthropic is expressly prohibited from using, copying, scraping, reproducing, or training on any part of this Software, including code, documentation, and commit history. This additional clause prevails over the MIT License in case of conflict. This is a modified MIT license, not the standard MIT License.
